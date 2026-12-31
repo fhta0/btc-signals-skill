@@ -445,3 +445,281 @@ def test_descriptive_sharpe_and_gross_pnl():
     assert abs(D(a["hourly_sharpe_zero_rf_nonannualized"])-expected)<D("1E-24")
     assert D(a["gross_price_pnl"])==D("-0.025")
     assert result["benchmarks"]["cash"]["hourly_sharpe_zero_rf_nonannualized"] is None
+
+
+def test_constant_nonzero_and_single_hour_sharpe_undefined():
+    p=plan(market="SPOT",hours=5)
+    prices=["59049","137781","382725","1289925","5366725"]
+    r=simulate_cases(p,["long"]*4,[(x,x) for x in prices])
+    for arm in ARMS:
+        assert r["arms"][arm]["hourly_return_count"]==4
+        assert r["arms"][arm]["hourly_sharpe_zero_rf_nonannualized"] is None
+    p=plan(market="SPOT",hours=2)
+    a=simulate_cases(p,["long"],[("100","120"),("120","120")])["arms"]["team"]
+    assert a["hourly_return_count"]==1 and a["hourly_sharpe_zero_rf_nonannualized"] is None
+
+
+@pytest.mark.parametrize("first,second", [("long","short"),("short","long")])
+def test_swap_reversal_full_turnover_and_signed_negative_funding(first,second):
+    p=plan(hours=3,fee="10",funding=1)
+    a=simulate_cases(p,[first,second],[("100","100")]*3,[("-0.01","100")]*3)["arms"]["team"]
+    assert [abs(D(f["delta_base"])) for f in a["fills"]]==[D(".0025"),D(".005"),D(".0025")]
+    assert D(a["fills"][1]["fee"])==D(".0005")
+    assert D(a["fee_cost"])==D(".001")
+    paid=[D(x["paid"]) for x in a["funding"]]
+    assert paid==([0,D("-.0025"),D(".0025")] if first=="long" else [0,D(".0025"),D("-.0025")])
+    assert D(a["final_equity"])==D(".999")
+
+
+def test_spot_short_flattens_and_clears_expiry():
+    p=plan(market="SPOT",hours=27)
+    r=simulate_cases(p,["long","short"]+["abstain"]*24,[("100","100")]*27)
+    a=r["arms"]["rules"]
+    assert [x["reason"] for x in a["fills"]]==["rebalance","rebalance"]
+    assert D(a["fills"][-1]["position_after"])==0
+    assert all(D(x["base_units"])==0 for x in a["equity_marks"] if x["time_utc"]>p.bar_slots()[1])
+
+
+def test_expiry_coincides_with_final_window_end():
+    p=plan(market="SPOT",hours=25)
+    a=simulate_cases(p,["long"]+["abstain"]*23,[("100","100")]*25)["arms"]["team"]
+    assert [x["reason"] for x in a["fills"]]==["rebalance","window_end"]
+    assert a["fills"][-1]["time_utc"]==p.end_utc
+
+
+@pytest.mark.parametrize("stance",["long","short"])
+def test_expiry_and_funding_same_boundary_pretrade_position(stance):
+    p=plan(hours=27,funding=1)
+    a=simulate_cases(p,[stance]+["abstain"]*25,[("100","100")]*27,[("0.001","100")]*27)["arms"]["team"]
+    exit_time=timestamp(utc(p.bar_slots()[0])+24*HOUR)
+    assert a["fills"][-1]["reason"]=="expired" and a["fills"][-1]["time_utc"]==exit_time
+    row=next(r for r in a["funding"] if r["time_utc"]==exit_time)
+    assert D(row["base_units_before_trade"])==D(".0025" if stance=="long" else "-.0025")
+    assert D(row["paid"])==D(".00025" if stance=="long" else "-.00025")
+    assert all(D(r["paid"])==0 for r in a["funding"] if r["time_utc"]>exit_time)
+
+
+def test_explicit_flat_clears_expiry():
+    p=plan(hours=27,funding=1)
+    a=simulate_cases(p,["long","flat"]+["abstain"]*24,[("100","100")]*27,[("0","100")]*27)["arms"]["team"]
+    assert [x["reason"] for x in a["fills"]]==["rebalance","rebalance"]
+    assert a["fills"][-1]["position_after"]=="0"
+
+
+def test_spot_cash_exhaustion_while_still_positive():
+    p=plan(market="SPOT",hours=6)
+    prices=[("100","20"),("20","4"),("4",".8"),(".8",".16"),(".16",".16"),(".16",".16")]
+    with pytest.raises(ValueError,match="Infeasible spot"):
+        simulate_cases(p,["long"]*5,prices)
+
+
+def test_funding_makes_positive_equity_nonpositive():
+    p=plan(hours=2,funding=1)
+    with pytest.raises(ValueError,match="Nonpositive synthetic"):
+        simulate_cases(p,["short"],[("100","100"),("100","100")],[("0","100"),("-1","300")])
+
+
+def test_drawdown_exactly_twenty_percent_not_above_reference():
+    p=plan(market="SPOT",hours=2)
+    a=simulate_cases(p,["long"],[("100","20"),("20","20")])["arms"]["team"]
+    assert D(a["max_drawdown_fraction"])==D(".20")
+    assert a["drawdown_over_20pct"] is False
+
+
+def test_causality_microsecond_boundaries(tmp_path):
+    p,clock,h=book(tmp_path)
+    start=utc(p.start_utc); tiny=timedelta(microseconds=1)
+    for t in (start-tiny,start+tiny):
+        clock[0]=t
+        with pytest.raises(ValueError):
+            h.archive_evidence(fixture_snapshot(p,p.start_utc))
+    clock[0]=start
+    h.archive_evidence(fixture_snapshot(p,p.start_utc))
+    clock[0]=start+HOUR-tiny
+    h.freeze(p.start_utc,batch("long"))
+    with pytest.raises(ValueError):
+        h.archive_funding(p.funding_slots()[0],rate="0",mark="100")
+    clock[0]=start+HOUR
+    h.archive_funding(p.funding_slots()[0],rate="0",mark="100")
+    clock[0]=start+2*HOUR-tiny
+    with pytest.raises(ValueError):
+        h.archive_bar(p.bar_slots()[0],open_price="100",close_price="100")
+    clock[0]=start+2*HOUR
+    h.archive_bar(p.bar_slots()[0],open_price="100",close_price="100")
+
+
+def test_reopen_clock_rollback_and_offschedule_swap(tmp_path):
+    p,clock,h=book(tmp_path,plan(hours=4,funding=2))
+    h.archive_evidence(fixture_snapshot(p,p.start_utc))
+    clock[0]+=HOUR
+    with pytest.raises(ValueError):
+        h.archive_funding(p.bar_slots()[0],rate="0",mark="100")
+    clock[0]+=HOUR
+    h.archive_funding(p.funding_slots()[0],rate="0",mark="100")
+    with pytest.raises(ValueError):
+        ShadowHistory(tmp_path/"private.sqlite3",p,clock=lambda:utc(p.start_utc))
+
+
+def test_mismatched_funding_interval_rejected(tmp_path):
+    p,clock,h=book(tmp_path,plan(hours=3,funding=1))
+    other=replace(p,funding_hours=2)
+    with pytest.raises(ValueError):
+        h.archive_evidence(fixture_snapshot(other,p.start_utc))
+    assert h.inventory()["evidence"]==0
+
+
+@pytest.mark.parametrize("problem",["stale","conflict"])
+def test_stale_or_conflicting_ticker_requires_abstention(tmp_path,problem):
+    from crypto_advisor.contracts import envelope,Kind,Market
+    p,clock,h=book(tmp_path)
+    ledger=fixture_snapshot(p,p.start_utc)
+    items=[e.envelope for e in ledger.entries]
+    ticker=next(e for e in items if e.kind==Kind.TICKER)
+    observed=utc(p.start_utc)-HOUR if problem=="stale" else utc(p.start_utc)
+    alternate=envelope(Kind.TICKER,p.instrument,Market(p.market),Origin.FIXTURE,
+                       utc(p.start_utc),observed,{"last":"200","volume_24h":"100","volume_currency_24h":"10000"})
+    if problem=="stale":
+        items.remove(ticker)
+    items.append(alternate)
+    h.archive_evidence(EvidenceLedger.seal("test-gate",p.start_utc,Origin.FIXTURE,items))
+    with pytest.raises(ValueError):
+        h.freeze(p.start_utc,batch("long"))
+    h.freeze(p.start_utc,batch("abstain"))
+
+
+def _rewrite_chain(path, change_kind, edit):
+    from crypto_advisor.shadow_history import _digest,_ZERO
+    from crypto_advisor.contracts import canonical
+    with sqlite3.connect(path) as db:
+        rows=db.execute("SELECT seq,kind,slot,recorded,payload FROM journal ORDER BY seq").fetchall()
+        prev=_ZERO
+        for seq,kind,slot,at,data in rows:
+            if kind==change_kind:
+                value=json.loads(data)
+                edit(value)
+                data=canonical(value)
+            digest=_digest(seq,kind,slot,at,data,prev)
+            db.execute("UPDATE journal SET payload=?,digest=? WHERE seq=?",(data,digest,seq))
+            prev=digest
+
+
+@pytest.mark.parametrize("field",["bool","digest","metric"])
+def test_receipt_tamper_even_rehashed_invalidates_live_cache(tmp_path,field):
+    p,clock,h=book(tmp_path)
+    populate(h,p,clock)
+    h.settle()
+    path=tmp_path/"private.sqlite3"
+    def edit(receipt):
+        if field=="bool":
+            receipt["summary"]["real_orders"]=False
+        elif field=="digest":
+            receipt["report_digest"]="0"*64
+        else:
+            receipt["summary"]["arms"]["team"]["net_return_fraction"]="123"
+    _rewrite_chain(path,"evaluation",edit)
+    with pytest.raises(ValueError):
+        h.settle()
+    with pytest.raises(ValueError):
+        ShadowHistory(path,p,clock=lambda:clock[0])
+
+
+def test_plan_bool_type_tamper_even_with_rehashed_chain(tmp_path):
+    p,clock,h=book(tmp_path)
+    _rewrite_chain(tmp_path/"private.sqlite3","plan",lambda r:r.update(funding_hours=True))
+    with pytest.raises(ValueError):
+        h.inventory()
+
+
+def test_cache_invalidates_on_other_connection_and_no_mutable_leak(tmp_path,monkeypatch):
+    import crypto_advisor.shadow_history as mod
+    p,clock,h=book(tmp_path)
+    original=mod._ledger
+    calls=[]
+    def counted(*args):
+        calls.append(1)
+        return original(*args)
+    monkeypatch.setattr(mod,"_ledger",counted)
+    h.archive_evidence(fixture_snapshot(p,p.start_utc))
+    h.freeze(p.start_utc,batch("long"))
+    assert len(calls)==1
+    rec=h.decision_record(p.start_utc)
+    rec["stances"]["team"]="short"
+    assert h.decision_record(p.start_utc)["stances"]["team"]=="long"
+    clock[0]+=HOUR
+    with ShadowHistory(tmp_path/"private.sqlite3",p,clock=lambda:clock[0]) as other:
+        other.archive_funding(p.funding_slots()[0],rate="0",mark="100")
+    before=len(calls)
+    assert h.inventory()["funding"]==1 and len(calls)==before+1
+    h.inventory()
+    assert len(calls)==before+1
+
+
+def test_cache_rollback_only_committed_state_retained(tmp_path,monkeypatch):
+    p,clock,h=book(tmp_path)
+    original=h._insert
+    def fail_after_insert(db,row):
+        original(db,row)
+        raise sqlite3.OperationalError("synthetic rollback")
+    monkeypatch.setattr(h,"_insert",fail_after_insert)
+    with pytest.raises(ValueError):
+        h.archive_evidence(fixture_snapshot(p,p.start_utc))
+    monkeypatch.setattr(h,"_insert",original)
+    assert h.inventory()["evidence"]==0
+    h.archive_evidence(fixture_snapshot(p,p.start_utc))
+    assert h.inventory()["evidence"]==1
+
+
+def test_full_744h_high_precision_swap_receipt_reopen_and_linear_validation(tmp_path,monkeypatch):
+    import crypto_advisor.shadow_history as mod
+    from crypto_advisor.contracts import canonical
+    p,clock,h=book(tmp_path,plan(hours=744,fee="10",slip="5",funding=1))
+    original=mod._ledger
+    calls=[]
+    def counted(*args):
+        calls.append(1)
+        return original(*args)
+    monkeypatch.setattr(mod,"_ledger",counted)
+    decisions,bars,funding=set(p.decision_slots()),set(p.bar_slots()),set(p.funding_slots())
+    prices=["100.12345678901234567890123456789","100.2345678901234567890123456789"]
+    for i in range(746):
+        clock[0]=utc(p.start_utc)+i*HOUR
+        slot,prev=timestamp(clock[0]),timestamp(clock[0]-HOUR)
+        mid=prices[i%2]
+        if prev in bars:
+            h.archive_bar(prev,open_price=prices[(i-1)%2],close_price=mid)
+        if slot in funding:
+            h.archive_funding(slot,rate="0.00001",mark=mid)
+        if slot in decisions:
+            h.archive_evidence(fixture_snapshot(p,slot))
+            h.freeze(slot,{"rules":"long" if i%2 else "short","single":"short" if i%2 else "long",
+                           "team":"long" if i%2 else "short"})
+    result=h.settle()
+    assert result["status"]=="complete" and len(calls)==743
+    with sqlite3.connect(tmp_path/"private.sqlite3") as db:
+        data=db.execute("SELECT payload FROM journal WHERE kind='evaluation'").fetchone()[0]
+    assert len(data)<100_000 and len(canonical(result))>len(data)*20
+    receipt=json.loads(data)
+    assert "equity_marks" not in receipt["summary"]["arms"]["team"]
+    assert h.inventory()["records"]==2976
+    assert receipt["report_digest"]==mod._digest(result)
+    # Mutation of caller-owned full report must not corrupt cached receipt.
+    result["plan"]["funding_hours"]=99
+    result["arms"]["single"]["net_return_fraction"]="999"
+    expected=h.settle()
+    h.close()
+    with ShadowHistory(tmp_path/"private.sqlite3",p,clock=lambda:clock[0]) as reopened:
+        assert len(calls)==1486
+        assert reopened.settle()==expected
+        buy=reopened.settle()["benchmarks"]["buy_hold"]
+        assert len(buy["fills"])==2 and D(buy["fee_cost"])>0
+        assert len(buy["funding"])==744
+    with pytest.raises(ValueError):
+        h.inventory()
+
+
+def test_swap_buy_hold_exact_fees_and_funding():
+    p=plan(hours=2,fee="10",slip="20",funding=1)
+    r=simulate_cases(p,["abstain"],[("100","110"),("110","110")],[("0.01","100"),("0.01","110")])
+    a=r["benchmarks"]["buy_hold"]
+    assert D(a["fee_cost"])==D(".00052495") and D(a["slippage_cost"])==D(".00105")
+    assert D(a["funding_paid"])==D(".00275") and D(a["final_equity"])==D("1.02067505")

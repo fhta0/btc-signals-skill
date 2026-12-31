@@ -59,3 +59,18 @@ These are accepted non-blocking observations, not changed in the approved merge.
   private deployment gates remain separate; never infer them from replay.
 - [ ] Add independently retained journal tail checkpoints and verified private
   backup/restore; in-file hash chains are not tamper-proof against the file owner.
+
+## PR #6 first review remediation
+
+- [x] Bound the max-window settlement receipt while preserving deterministic full
+  report reconstruction and a full-report digest; regression exercises 744h
+  SWAP with hourly funding and verifies reopen/idempotence.
+- [x] Suppress near-zero variance Sharpe artifacts; test constant nonzero and
+  single-return cases.
+- [x] Cache verified evidence within the owned connection; invalidate and replay
+  on concurrent commits; no open transaction between API calls.
+- [x] Validate frozen funding schedule, canonical JSON types, and effective-open
+  expiry semantics; add adversarial replay and cost/risk/causality regressions.
+- [ ] For future larger or distributed journals, benchmark cross-process replay,
+  consider independent authenticated checkpoints and an explicit migration plan.
+  The current bounded prerelease format intentionally does not auto-migrate 2.3.1.

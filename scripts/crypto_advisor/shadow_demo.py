@@ -43,21 +43,21 @@ def shadow_demo():
               ("short", "abstain", "long"), ("flat", "long", "abstain")]
     prices = [("100","105"), ("105","95"), ("95","90"), ("90","110"), ("110","110")]
     with TemporaryDirectory(prefix="advisor-shadow-fixture-") as tmp:
-        history = ShadowHistory(Path(tmp)/"fixture.sqlite3", plan, clock=lambda:clock[0], create=True)
-        decisions, bars, funding = plan.decision_slots(), plan.bar_slots(), plan.funding_slots()
-        for i in range(7):
-            clock[0] = utc(plan.start_utc)+i*HOUR
-            slot = timestamp(clock[0])
-            prev = timestamp(clock[0]-HOUR)
-            if prev in bars:
-                op, end = prices[bars.index(prev)]
-                history.archive_bar(prev, open_price=op, close_price=end)
-            if slot in funding:
-                history.archive_funding(slot, rate="0.001", mark=prices[bars.index(slot)][0])
-            if slot in decisions:
-                history.archive_evidence(fixture_snapshot(plan, slot))
-                history.freeze(slot, dict(zip(ARMS, script[decisions.index(slot)])))
-        result = history.settle()
-        result["journal"] = history.inventory()
-        result["scripted_stances"] = True
+        with ShadowHistory(Path(tmp)/"fixture.sqlite3", plan, clock=lambda:clock[0], create=True) as history:
+            decisions, bars, funding = plan.decision_slots(), plan.bar_slots(), plan.funding_slots()
+            for i in range(7):
+                clock[0] = utc(plan.start_utc)+i*HOUR
+                slot = timestamp(clock[0])
+                prev = timestamp(clock[0]-HOUR)
+                if prev in bars:
+                    op, end = prices[bars.index(prev)]
+                    history.archive_bar(prev, open_price=op, close_price=end)
+                if slot in funding:
+                    history.archive_funding(slot, rate="0.001", mark=prices[bars.index(slot)][0])
+                if slot in decisions:
+                    history.archive_evidence(fixture_snapshot(plan, slot))
+                    history.freeze(slot, dict(zip(ARMS, script[decisions.index(slot)])))
+            result = history.settle()
+            result["journal"] = history.inventory()
+            result["scripted_stances"] = True
     return result

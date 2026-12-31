@@ -10,7 +10,7 @@ D = Decimal
 HOUR = timedelta(hours=1)
 ARMS = ("rules", "single", "team")
 STANCES = frozenset(("long", "flat", "short", "abstain"))
-VERSION = "2.3.1"
+VERSION = "2.3.2"
 TARGET = D("0.25")
 INITIAL = D(1)
 HOLD = timedelta(hours=24)
@@ -143,11 +143,15 @@ class _Account:
         equity = [INITIAL] + opens[1:]
         returns = [b/a-1 for a,b in zip(equity,equity[1:])]
         sharpe = None
-        if len(returns) >= 2:
+        if len(returns) >= 2 and len(set(returns)) > 1:
             mean = sum(returns, D(0))/len(returns)
             var = sum(((r-mean)**2 for r in returns), D(0))/(len(returns)-1)
-            if var:
-                sharpe = fmt(mean/var.sqrt())
+            std = var.sqrt()
+            # Suppress Decimal division/accumulation noise, not economically
+            # meaningful variance. Returns within this numerical floor are
+            # indistinguishable at our chosen reporting precision.
+            if std > D("1e-30") * max(D(1), abs(mean)):
+                sharpe = fmt(mean/std)
         return {"initial_equity": "1", "final_equity": fmt(final), "net_return_fraction": fmt(final-1),
                 "max_drawdown_fraction": fmt(self.drawdown), "drawdown_over_20pct": self.drawdown > D("0.20"),
                 "hourly_return_count": len(returns), "hourly_sharpe_zero_rf_nonannualized": sharpe,
