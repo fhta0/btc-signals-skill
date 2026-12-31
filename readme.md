@@ -40,7 +40,7 @@ python scripts/advisor_review.py --market --symbol BTC-USDT --market-type SPOT
 
 ## 新包安装与兼容
 
-建议 Python 3.12：
+建议使用 Python 3.12 和独立虚拟环境。本阶段不发布到公开 PyPI。
 
 ```bash
 python -m pip install -e .
@@ -71,10 +71,17 @@ crypto-investment-advisor/
 ├── requirements.txt
 ├── pytest.ini
 ├── pyproject.toml
+├── MANIFEST.in
+├── docs/
+├── tests/
 ├── skills/
 │   └── py_btc_signals/
 │       └── SKILL.md
 └── scripts/
+    ├── crypto_advisor/  # 公开 CLI
+    ├── advisor/         # 共享研究与本地历史模块
+    ├── advisor_review.py
+    ├── advisor_history.py
     ├── datasource/
     │   ├── __init__.py
     │   ├── base.py

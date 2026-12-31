@@ -22,6 +22,12 @@ htmlcov/
 # Data & local outputs
 data/
 *.csv
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
 
 # IDE / OS
 .idea/

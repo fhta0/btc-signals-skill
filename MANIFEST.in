@@ -1,0 +1,13 @@
+# The source distribution is a wheel-build input, not a full developer checkout.
+prune tests
+prune skills
+prune docs
+prune .github
+prune data
+prune logs
+prune build
+prune dist
+exclude CLAUDE.md pytest.ini requirements.txt .gitignore
+exclude scripts/advisor_review.py scripts/advisor_history.py
+exclude scripts/okx_live_trade.py scripts/paper_trade.py scripts/backtest.py
+global-exclude .env .env.* *.sqlite *.sqlite-* *.sqlite3 *.sqlite3-* *.db *.db-* *.pyc *.pyo *.csv

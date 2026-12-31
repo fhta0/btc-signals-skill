@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Crypto Investment Advisor: read-only crypto research with the legacy `py_btc_signals` Skill, public market indicators, and private local research history. New packaged entry point (`crypto-advisor`) only exposes public market and synthetic demo modes; never invoke historical trade executors from the advisor workflow. Multi-agent research is planned, not implemented.
 
-**Python 3.10+ required.** Market data is loaded through a **`DataSource` abstraction** (`scripts/datasource/`). Supported backends:
+**Python 3.12+ required for the package; legacy scripts retain their entrypoints.** Market data is loaded through a **`DataSource` abstraction** (`scripts/datasource/`). Supported backends:
 
 - **`okx`** — OKX public REST candles (default for market data; no API key)
 - **`yfinance`** — Yahoo Finance (optional)
@@ -25,7 +25,7 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-Dependencies: `yfinance>=0.2.28`, `pandas>=2.0.0`, `numpy>=1.24.0`, `matplotlib>=3.7.0`, `pytest>=8.0.0`
+Dependencies: `yfinance>=0.2.28`, `pandas>=2.0.0`, `numpy>=1.24.0`, `matplotlib>=3.7.0`, `pytest>=8.0.0`, `httpx>=0.28,<1`, `tzdata>=2024.1`
 
 ## Common Commands
 

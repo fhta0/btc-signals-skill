@@ -38,10 +38,10 @@ def main(argv=None):
                 report=json.load(f)
             # Validate before creating a database; record revalidates under its own contract.
             normalize(report)
-            with History(args.db,args.scope,report.get("account_environment")) as h:
+            with History(args.db,args.scope,report.get("account_environment"),repo=REPO) as h:
                 h.record(report)
         else:
-            with History(args.db,args.scope) as h:
+            with History(args.db,args.scope,repo=REPO) as h:
                 if args.command=="attest":
                     h.attest(args.observed_at,args.verified_net_flow_usd,args.at_end_boundary)
                 elif args.command=="queue":

@@ -1,5 +1,7 @@
 """Shared synthetic fixtures; no network or credentials."""
 from . import account
+from .risk import review
+
 
 def demo_snapshot():
     return {
@@ -10,3 +12,9 @@ def demo_snapshot():
         "derivatives": account.pnl([{"instType":"SWAP","instId":"BTC-USDT-SWAP","pos":"1","ccy":"USDT","upl":"-75","notionalUsd":"1500"}]),
     }
 
+
+def demo_report():
+    snap = demo_snapshot()
+    return {"mode": "synthetic_example", "account": snap,
+            "risk": review(snap, "0.92", "1"),
+            "note": "Illustration only, no investment recommendation."}

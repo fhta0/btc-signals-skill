@@ -115,7 +115,13 @@ class History:
     def __init__(self, path, scope, environment=None, repo=None):
         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}",scope):
             raise ValueError("Use a non-identifying scope alias")
-        repo = repo or Path(__file__).resolve().parents[2]
+        if repo is None:
+            module = Path(__file__).resolve()
+            repo = module.parents[2]
+            if (any(part.lower() in {"site-packages", "dist-packages"} for part in module.parts)
+                    or not (repo / ".git").exists()
+                    or module != repo / "scripts" / "advisor" / "history.py"):
+                raise ValueError("Explicit trusted repository root required outside a source checkout")
         p = private_path(path,repo)
         existed = p.exists()
         if not existed:
