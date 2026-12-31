@@ -138,3 +138,33 @@ def test_history_implicit_repo_fails_closed(tmp_path, installed):
 def test_old_skill_metadata_stable():
     path = ROOT / "skills" / "py_btc_signals" / "SKILL.md"
     assert "name: py_btc_signals" in path.read_text(encoding="utf-8").split("---")[1]
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "cp1252"])
+def test_research_demo_encoding(encoding):
+    from crypto_advisor.research_demo import demo_report
+    with patch("httpx.Client", side_effect=AssertionError("no network")), \
+         patch("urllib.request.urlopen", side_effect=AssertionError("no network")):
+        code, raw, report = invoke(new_main, ["--research-demo"], encoding)
+    assert code == 0 and raw.isascii()
+    assert report == demo_report()
+    assert report["risk_increase_authorized"] is False
+
+
+def test_research_demo_closed_stdout_pipe():
+    with subprocess.Popen([sys.executable, "-m", "crypto_advisor", "--research-demo"],
+                          cwd=ROOT / "scripts", stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        proc.stdout.close()
+        err = proc.stderr.read()
+        assert proc.wait(timeout=20) == 2
+    assert b"Advisor stopped:" in err
+    assert b"Traceback" not in err and b"Exception ignored" not in err
+
+
+@pytest.mark.parametrize("error", [ValueError("SENSITIVE_FIXTURE"), OSError("SENSITIVE_FIXTURE")])
+def test_research_demo_error_redacted(error):
+    with patch("crypto_advisor.research_demo.demo_report", side_effect=error), \
+         redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+        assert new_main(["--research-demo"]) == 2
+    assert not out.getvalue() and "Advisor stopped:" in err.getvalue()
+    assert "SENSITIVE_FIXTURE" not in err.getvalue()

@@ -19,6 +19,9 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = {
     "crypto_advisor/__init__.py", "crypto_advisor/__main__.py", "crypto_advisor/cli.py",
+    "crypto_advisor/contracts.py", "crypto_advisor/market_tools.py", "crypto_advisor/evidence.py",
+    "crypto_advisor/data_quality.py",
+    "crypto_advisor/model_adapter.py", "crypto_advisor/research_demo.py",
     "advisor/__init__.py", "advisor/account.py", "advisor/client.py", "advisor/config.py",
     "advisor/demo.py", "advisor/errors.py", "advisor/history.py", "advisor/market.py",
     "advisor/notifications.py", "advisor/public_cli.py", "advisor/risk.py", "advisor/snapshot.py",
@@ -92,10 +95,15 @@ def check(source, workspace):
     assert legacy == module == command
     probe = """
 import importlib.util
+import io
+from contextlib import redirect_stdout
 from pathlib import Path
 import sys
 from crypto_advisor.cli import main
-assert "advisor.client" not in sys.modules and "httpx" not in sys.modules
+with redirect_stdout(io.StringIO()):
+    assert main(["--demo"]) == 0
+    assert main(["--research-demo"]) == 0
+assert "advisor.client" not in sys.modules and "httpx" not in sys.modules and "advisor.market" not in sys.modules
 import crypto_advisor, advisor, datasource
 for package in (crypto_advisor, advisor, datasource):
     assert Path(package.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
