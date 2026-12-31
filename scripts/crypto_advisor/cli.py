@@ -11,7 +11,15 @@ def main(argv=None):
     mode.add_argument("--research-demo", action="store_true", help="Offline V2.2a synthetic evidence and mock model")
     mode.add_argument("--agent-demo", choices=("single", "team"), help="Offline V2.2b synthetic agent runner")
     mode.add_argument("--evaluation-demo", action="store_true", help="Offline paired synthetic agent evaluation")
+    mode.add_argument("--shadow-demo", action="store_true", help="Offline synthetic V2.3 historical simulation")
     args = parser.parse_args(argv)
+    if args.shadow_demo:
+        from .shadow_demo import shadow_demo
+        try:
+            write_json(shadow_demo())
+            return 0
+        except (ValueError, OSError):
+            return report_error()
     if args.evaluation_demo:
         from .evaluation import evaluate_fixture
         try:
