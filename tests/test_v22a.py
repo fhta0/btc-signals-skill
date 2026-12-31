@@ -8,17 +8,18 @@ from contextlib import redirect_stdout
 from pathlib import Path
 import sys
 from unittest.mock import patch
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from crypto_advisor.contracts import (Kind, Market, Origin, Status, envelope, numeric,
-                                      timestamp, utc, epoch_ms)
+                                      timestamp, utc, epoch_ms, FAILURE_LIMITATIONS)
 from crypto_advisor.market_tools import get_market_snapshot, get_derivatives_context, fetch_public_context
-from crypto_advisor.evidence import EvidenceLedger, Claim, publication_gate, compare_open_interest
+from crypto_advisor.evidence import EvidenceLedger, Evidence, Claim, publication_gate, compare_open_interest
 from crypto_advisor.data_quality import compare_prices
-from crypto_advisor.model_adapter import ModelPolicy
+from crypto_advisor.model_adapter import ModelPolicy, OfflineMockAdapter
 from crypto_advisor.research_demo import demo_report
 from crypto_advisor.cli import main
 
@@ -346,3 +347,311 @@ def test_single_snapshot_cannot_inject_oi_change():
         replace(item, values=tuple(sorted(vals.items())))
     projected = envelope(Kind.OPEN_INTEREST, INST, Market.SWAP, Origin.FIXTURE, NOW, BAR, vals)
     assert dict(projected.values)["oi_change_contracts"] is None
+
+
+# PR #3 review regressions: both constructor invariants and final gate fail closed.
+
+
+def _limits(item, *added):
+    return tuple(sorted(set(item.limitations) | set(added)))
+
+
+@pytest.mark.parametrize("kind", list(Kind))
+@pytest.mark.parametrize("status", list(Status))
+def test_swap_cannot_claim_not_applicable(kind, status):
+    if kind in (Kind.CANDLE_15M, Kind.CANDLE_1H, Kind.CANDLE_4H):
+        item = next(x for x in get_market_snapshot(candle_result(), INST, Market.SWAP, NOW) if x.kind == kind)
+    else:
+        item = next(x for x in context() if x.kind == kind)
+    if status == Status.UNAVAILABLE:
+        item = envelope(kind, INST, Market.SWAP, Origin.FIXTURE, NOW, None, {})
+    elif status == Status.STALE:
+        age = timedelta(days=1)
+        item = envelope(kind, INST, Market.SWAP, Origin.FIXTURE, NOW, BAR-age, dict(item.values))
+    elif status == Status.PARTIAL:
+        item = envelope(kind, INST, Market.SWAP, Origin.FIXTURE, NOW, BAR, dict(item.values), ("incomplete_input",))
+    assert item.status == status
+    with pytest.raises(ValueError):
+        replace(item, limitations=_limits(item, "not_applicable"))
+
+
+@pytest.mark.parametrize("kind", [Kind.CANDLE_15M, Kind.CANDLE_1H, Kind.CANDLE_4H, Kind.TICKER])
+@pytest.mark.parametrize("status", [Status.OK, Status.UNAVAILABLE, Status.PARTIAL, Status.STALE])
+def test_spot_candle_or_ticker_cannot_claim_not_applicable(kind, status):
+    values = {"last": "100", "volume_24h": "1", "volume_currency_24h": "100",
+              "close": "100", "rsi": "50", "macd_histogram": "0"}
+    when = BAR if status != Status.STALE else BAR-timedelta(days=1)
+    item = envelope(kind, "BTC-USDT", Market.SPOT, Origin.FIXTURE, NOW,
+                    None if status == Status.UNAVAILABLE else when, values,
+                    ("incomplete_input",) if status == Status.PARTIAL else ())
+    assert item.status == status
+    with pytest.raises(ValueError):
+        replace(item, limitations=_limits(item, "not_applicable"))
+
+
+@pytest.mark.parametrize("failure", sorted(FAILURE_LIMITATIONS))
+def test_ok_status_rejects_all_failure_limitations(failure):
+    ticker = context()[-1]
+    with pytest.raises(ValueError):
+        replace(ticker, limitations=_limits(ticker, failure))
+
+
+def test_origin_and_unavailable_reason_are_semantically_consistent():
+    ticker = context()[-1]
+    with pytest.raises(ValueError):
+        replace(ticker, origin=Origin.PUBLIC)
+    public = envelope(Kind.TICKER, INST, Market.SWAP, Origin.PUBLIC, NOW, BAR, dict(ticker.values))
+    with pytest.raises(ValueError):
+        replace(public, limitations=_limits(public, "fixture_not_market_data"))
+    unavailable = envelope(Kind.TICKER, INST, Market.SWAP, Origin.FIXTURE, NOW, None, {})
+    with pytest.raises(ValueError):
+        replace(unavailable, limitations=("fixture_not_market_data",))
+    partial = envelope(Kind.TICKER, INST, Market.SWAP, Origin.FIXTURE, NOW, BAR, {"last": "100"})
+    for invalid in ("stale_observation", "future_observation", "unconfirmed_bar", "upstream_unavailable", "missing_or_invalid"):
+        with pytest.raises(ValueError):
+            replace(partial, limitations=_limits(partial, invalid))
+    stale = envelope(Kind.TICKER, INST, Market.SWAP, Origin.FIXTURE, NOW, BAR-timedelta(hours=1), dict(ticker.values))
+    with pytest.raises(ValueError):
+        replace(stale, limitations=("fixture_not_market_data",))
+
+
+def test_gate_defensively_rejects_wrong_not_applicable_and_failed_ok():
+    available = context()[-1]
+    unavailable = envelope(Kind.TICKER, "ETH-USDT-SWAP", Market.SWAP, Origin.FIXTURE, NOW, None, {})
+    book = ledger((available, unavailable))
+    claim = claim_for(book.entries[0])
+    assert publication_gate(book, (claim,)) == "wait_for_data"
+    # Deliberately bypass the frozen constructor, simulating a corrupted internal object.
+    # This does not represent a model write API; it exercises final gate independently.
+    object.__setattr__(unavailable, "limitations", ("fixture_not_market_data", "not_applicable"))
+    assert publication_gate(book, (claim,)) == "wait_for_data"
+    book = ledger((available,))
+    claim = claim_for(book.entries[0])
+    object.__setattr__(available, "limitations", ("fixture_not_market_data", "stale_observation"))
+    assert not book.verify_claim(claim)
+    assert publication_gate(book, (claim,)) == "wait_for_data"
+
+
+def ticker(price="100", *, inst=INST, market=Market.SWAP, seconds=60, origin=Origin.FIXTURE):
+    return envelope(Kind.TICKER, inst, market, origin, NOW, NOW-timedelta(seconds=seconds),
+                    {"last": price, "volume_24h": "1", "volume_currency_24h": "1"})
+
+
+@pytest.mark.parametrize("gap", [60, 61, 210])
+@pytest.mark.parametrize("basis", [False, True])
+def test_comparison_window_and_publication(gap, basis):
+    a = ticker("100", inst="BTC-USDT" if basis else INST,
+               market=Market.SPOT if basis else Market.SWAP, seconds=30)
+    b = ticker("100", seconds=30+gap)
+    outcome = "within_offline_threshold" if gap <= 60 else "window_exceeded"
+    assert compare_prices(a, b)["status"] == outcome
+    assert compare_prices(b, a)["status"] == outcome
+    book = ledger((a, b))
+    assert publication_gate(book, (claim_for(book.entries[0]),)) == (
+        "research_only" if gap <= 60 else "wait_for_data")
+
+
+@pytest.mark.parametrize("basis", [False, True])
+def test_large_differences_outside_window_block(basis):
+    a = ticker("100", inst="BTC-USDT" if basis else INST,
+               market=Market.SPOT if basis else Market.SWAP, seconds=240)
+    b = ticker("150", seconds=30)
+    book = ledger((a, b))
+    assert compare_prices(a, b)["status"] == "window_exceeded"
+    assert publication_gate(book, (claim_for(book.entries[0]),)) == "wait_for_data"
+
+
+@pytest.mark.parametrize("value,expected", [("100.5", "within_offline_threshold"),
+                                           ("100.50000000000000000000000001", "conflict"),
+                                           ("100.499999999999999999", "within_offline_threshold")])
+def test_same_market_price_threshold_exact(value, expected):
+    a, b = ticker("100"), ticker(value, seconds=30)
+    assert compare_prices(a, b)["status"] == expected
+    assert compare_prices(b, a)["status"] == expected
+    book = ledger((a, b))
+    assert publication_gate(book, (claim_for(book.entries[0]),)) == (
+        "research_only" if expected == "within_offline_threshold" else "wait_for_data")
+
+
+@pytest.mark.parametrize("value,expected", [("102", "within_offline_threshold"), ("98", "within_offline_threshold"),
+                                           ("102.00000000000000000001", "conflict"), ("97.99999999999999999999", "conflict")])
+def test_basis_threshold_exact_and_input_hashes(value, expected):
+    spot = ticker("100", inst="BTC-USDT", market=Market.SPOT)
+    swap = ticker(value, seconds=30)
+    a, b = compare_prices(spot, swap), compare_prices(swap, spot)
+    assert a["status"] == b["status"] == expected
+    assert a["difference_fraction"] == b["difference_fraction"]
+    assert a["left_hash"] == spot.content_hash and a["right_hash"] == swap.content_hash
+    assert b["left_hash"] == swap.content_hash and b["right_hash"] == spot.content_hash
+    book = ledger((spot, swap))
+    assert publication_gate(book, (claim_for(book.entries[0]),)) == (
+        "research_only" if expected == "within_offline_threshold" else "wait_for_data")
+
+
+def test_unrelated_assets_do_not_block_and_origins_not_comparable():
+    a = ticker(seconds=240)
+    b = ticker("150", inst="ETH-USDT", market=Market.SPOT, seconds=30)
+    assert compare_prices(a, b)["status"] == "unavailable"
+    book = ledger((a, b))
+    assert publication_gate(book, (claim_for(book.entries[0]),)) == "research_only"
+    assert compare_prices(a, ticker(origin=Origin.PUBLIC))["status"] == "unavailable"
+
+
+@pytest.mark.parametrize("start_delta,end_delta", [
+    (4*3600, 8*3600+0.5), (-5*3600, 3600), (4*3600, 29*3600),
+    (25*3600, 29*3600), (4*3600, None), (0, 0),
+])
+def test_bad_funding_schedule_fails_partial(start_delta, end_delta):
+    res = fixtures()
+    row = res[Kind.FUNDING]["data"][0]
+    row["fundingTime"] = ms(BAR+timedelta(seconds=start_delta))
+    row["nextFundingTime"] = "" if end_delta is None else ms(BAR+timedelta(seconds=end_delta))
+    item = context(res)[0]
+    assert item.status == Status.PARTIAL
+    assert dict(item.values)["funding_interval_seconds"] is None
+    assert dict(item.values)["funding_rate"] == "-0.0002"
+
+
+@pytest.mark.parametrize("start_delta,interval", [(0, 1), (86400, 86400), (3600, 14400)])
+def test_funding_schedule_exact_allowed_bounds(start_delta, interval):
+    res = fixtures()
+    row = res[Kind.FUNDING]["data"][0]
+    row["fundingTime"] = ms(BAR+timedelta(seconds=start_delta))
+    row["nextFundingTime"] = ms(BAR+timedelta(seconds=start_delta+interval))
+    item = context(res)[0]
+    assert item.status == Status.OK
+    assert dict(item.values)["funding_interval_seconds"] == str(interval)
+
+
+@pytest.mark.parametrize("response", ["deep_json", "429", "500", "204", "bad_utf8", "encoded"])
+def test_extra_upstream_failures_are_redacted(response):
+    calls = []
+    def handler(req):
+        assert req.headers.get("Accept-Encoding") == "identity"
+        calls.append(req.url.path)
+        if response == "deep_json":
+            nested = b"["*10000 + b'"PRIVATE_FIXTURE"' + b"]"*10000
+            return httpx.Response(200, content=nested)
+        if response == "bad_utf8":
+            return httpx.Response(200, content=b'{"private":"PRIVATE_FIXTURE\xff"}')
+        if response == "encoded":
+            # Raw stream ensures httpx does not attempt decompression before our check.
+            return httpx.Response(200, headers={"Content-Encoding": "gzip"},
+                                  stream=httpx.ByteStream(b"PRIVATE_FIXTURE"))
+        return httpx.Response(int(response), content=b"" if response == "204" else b"PRIVATE_FIXTURE")
+    items = fetch_public_context(INST, Market.SWAP, cutoff=NOW, transport=httpx.MockTransport(handler))
+    assert len(calls) == 3 and len(set(calls)) == 3
+    assert all(x.status == Status.UNAVAILABLE and "upstream_unavailable" in x.limitations for x in items)
+    assert "PRIVATE_FIXTURE" not in json.dumps([x.to_dict() for x in items])
+
+
+@pytest.mark.parametrize("budget", [Decimal("-1"), Decimal("NaN"), Decimal("sNaN"), Decimal("Infinity"),
+                                   float("nan"), False, True, 0.0, 0, "0", None])
+def test_model_budget_requires_exact_finite_decimal_zero(budget):
+    with pytest.raises(ValueError):
+        ModelPolicy(external_budget_usd=budget)
+
+
+@pytest.mark.parametrize("permission", [1, 0, True, "false", None])
+def test_model_permission_must_be_exact_false(permission):
+    with pytest.raises(ValueError):
+        ModelPolicy(allow_external_portfolio_summary=permission)
+
+
+def test_model_and_gate_reject_duck_typed_ledger():
+    dummy = SimpleNamespace(origin=Origin.FIXTURE, entries=ledger().entries, verify_claim=lambda c: True)
+    claim = claim_for(ledger().entries[-1])
+    assert publication_gate(dummy, (claim,)) == "wait_for_data"
+    with pytest.raises(ValueError):
+        OfflineMockAdapter().evaluate(dummy)
+    with pytest.raises(ValueError):
+        ModelPolicy().run_fixture(dummy)
+    assert ModelPolicy(Decimal("0.00")).run_fixture(ledger()).cost_usd == 0
+
+
+def oi_entry(price, *, observed, cutoff=None, origin=Origin.FIXTURE, run="oi", inst=INST):
+    cutoff = cutoff or observed
+    item = envelope(Kind.OPEN_INTEREST, inst, Market.SWAP, origin, cutoff, observed,
+                    {"oi_contracts": price, "oi_base": "1", "oi_usd": "1"}, ("no_comparable_prior_oi",))
+    return EvidenceLedger.seal(run, cutoff, origin, (item,)).entries[0]
+
+
+@pytest.mark.parametrize("prior,current,expected", [("0", "42.5", "42.5"), ("40.5", "42.5", "2"),
+                                                       ("42.5", "40.5", "-2"), ("42.5", "42.5", "0")])
+def test_oi_delta_is_canonical_and_has_bound_ids(prior, current, expected):
+    a = oi_entry(prior, observed=NOW-timedelta(hours=1), run="prior")
+    b = oi_entry(current, observed=NOW, run="current")
+    out = compare_open_interest(a, b)
+    assert out["status"] == "ok" and out["change_contracts"] == expected
+    assert out["from_evidence_id"] == a.evidence_id and out["to_evidence_id"] == b.evidence_id
+
+
+@pytest.mark.parametrize("window", [0, 1, 7200, 7201])
+def test_oi_window_boundary(window):
+    a = oi_entry("40", observed=NOW-timedelta(seconds=window), run="prior")
+    b = oi_entry("42", observed=NOW, run="current")
+    result = compare_open_interest(a, b)
+    assert result["status"] == ("ok" if 0 < window <= 7200 else "unavailable")
+
+
+def test_oi_cutoff_origin_stale_unsealed_and_invalid_types():
+    a = oi_entry("40", observed=NOW-timedelta(seconds=60), cutoff=NOW+timedelta(seconds=60), run="prior")
+    b = oi_entry("42", observed=NOW, run="current")
+    assert compare_open_interest(a, b)["status"] == "unavailable"
+    public = oi_entry("40", observed=BAR, origin=Origin.PUBLIC, run="public")
+    assert compare_open_interest(public, b)["status"] == "unavailable"
+    stale = oi_entry("40", observed=NOW-timedelta(seconds=301), cutoff=NOW, run="stale")
+    assert compare_open_interest(stale, b)["status"] == "unavailable"
+    other = oi_entry("40", observed=BAR, inst="ETH-USDT-SWAP", run="other")
+    assert compare_open_interest(other, b)["status"] == "unavailable"
+    with pytest.raises(ValueError):
+        Evidence("UNTRUSTED_ID", b.envelope)
+    with pytest.raises(ValueError):
+        Evidence("a"*64, b.envelope, "forged")
+    with pytest.raises(ValueError):
+        replace(b, run_id="forged")
+    assert compare_open_interest(SimpleNamespace(evidence_id="UNTRUSTED_ID", envelope=b.envelope), b)["status"] == "unavailable"
+    # Defense in depth against corrupted trusted-Python state.
+    object.__setattr__(a, "evidence_id", "UNTRUSTED_ID")
+    assert compare_open_interest(a, b)["status"] == "unavailable"
+
+
+@pytest.mark.parametrize("macd", [None, "", 0, [], {}])
+def test_missing_macd_retains_other_candle_fields(macd):
+    res = candle_result()
+    res["frames"]["15m"]["indicators"]["macd"] = macd
+    item = get_market_snapshot(res, INST, Market.SWAP, NOW)[0]
+    assert item.status == Status.PARTIAL
+    assert dict(item.values) == {"close":"100", "rsi":"50", "macd_histogram":None}
+
+
+@pytest.mark.parametrize("frame_present", [True, False])
+def test_upstream_candle_error_precedes_frame(frame_present):
+    res = candle_result()
+    res["complete"] = False
+    res["errors"]["15m"] = "PRIVATE_FIXTURE"
+    if not frame_present:
+        del res["frames"]["15m"]
+    item = get_market_snapshot(res, INST, Market.SWAP, NOW)[0]
+    assert item.status == Status.UNAVAILABLE
+    assert "upstream_unavailable" in item.limitations and "unconfirmed_bar" not in item.limitations
+    assert "PRIVATE_FIXTURE" not in json.dumps(item.to_dict())
+
+
+@pytest.mark.parametrize("ticker_available", [True, False])
+def test_end_to_end_spot_non_applicability_is_only_valid_exemption(ticker_available):
+    inst, market = "BTC-USDT", Market.SPOT
+    res = candle_result()
+    res["instrument"], res["market_type"] = inst, market.value
+    candles = get_market_snapshot(res, inst, market, NOW)
+    responses = fixtures(inst, market)
+    if not ticker_available:
+        del responses[Kind.TICKER]
+    funding, oi, last = context(responses, inst, market)
+    assert all(x.status == Status.UNAVAILABLE for x in (funding, oi))
+    assert all(x.limitations == ("fixture_not_market_data", "not_applicable") for x in (funding, oi))
+    book = ledger(candles + (funding, oi, last))
+    result = ModelPolicy().run_fixture(book)
+    assert result.decision_status == ("research_only" if ticker_available else "wait_for_data")
+    assert publication_gate(book, result.claims) == result.decision_status
+    assert result.cost_usd == Decimal(0)

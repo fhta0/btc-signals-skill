@@ -1,10 +1,10 @@
 """Read-only adapters. Explicit public GET only; all normalizers are offline."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 
-from .contracts import (FRAME_SECONDS, Kind, Market, Origin, SOURCES, ToolEnvelope,
+from .contracts import (Kind, Market, Origin, SOURCES, ToolEnvelope,
                         envelope, epoch_ms, instrument, utc)
 
 _FRAME_MAP = {"15m": Kind.CANDLE_15M, "1h": Kind.CANDLE_1H, "4h": Kind.CANDLE_4H}
@@ -28,21 +28,26 @@ def get_market_snapshot(result: dict, inst: str, market: Market, cutoff: datetim
         observed, values = None, {}
         limits = {"heuristic_not_probability"}
         if valid:
-            try:
-                data = result["frames"][frame]
-                if frame in result["errors"] or data["candle_confirmed"] is not True:
-                    limits.add("unconfirmed_bar")
-                else:
-                    observed = utc(data["bar_end_utc"])
-                    if utc(data["timestamp"]) != observed:
-                        raise ValueError("Conflicting timestamps")
-                    indicators = data["indicators"]
-                    values = {"close": indicators.get("current_price"), "rsi": indicators.get("rsi"),
-                              "macd_histogram": indicators.get("macd", {}).get("histogram")}
-                    if result["complete"] is not True or result["errors"]:
-                        limits.add("incomplete_input")
-            except (ValueError, TypeError, KeyError, AttributeError):
-                observed, values = None, {}
+            if frame in result["errors"]:
+                # The upstream adapter does not return a frame for failed periods.
+                limits.add("upstream_unavailable")
+            else:
+                try:
+                    data = result["frames"][frame]
+                    if data["candle_confirmed"] is not True:
+                        limits.add("unconfirmed_bar")
+                    else:
+                        observed = utc(data["bar_end_utc"])
+                        if utc(data["timestamp"]) != observed:
+                            raise ValueError("Conflicting timestamps")
+                        indicators = data["indicators"]
+                        macd = indicators.get("macd")
+                        values = {"close": indicators.get("current_price"), "rsi": indicators.get("rsi"),
+                                  "macd_histogram": macd.get("histogram") if isinstance(macd, dict) else None}
+                        if result["complete"] is not True or result["errors"]:
+                            limits.add("incomplete_input")
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    observed, values = None, {}
         items.append(envelope(kind, inst, market, origin, cutoff, observed, values, limits))
     return tuple(items)
 
@@ -82,9 +87,11 @@ def get_derivatives_context(responses: dict[Kind, dict], inst: str, market: Mark
                     values["funding_rate"] = row.get("fundingRate")
                     try:
                         start, end = epoch_ms(row.get("fundingTime")), epoch_ms(row.get("nextFundingTime"))
-                        interval = (end - start).total_seconds()
-                        if end > observed and 0 < interval <= 86400:
-                            values["funding_interval_seconds"] = int(interval)
+                        delta_ms = int(row["nextFundingTime"]) - int(row["fundingTime"])
+                        if (observed <= start <= observed + timedelta(hours=24)
+                                and end > start and 0 < delta_ms <= 86_400_000
+                                and delta_ms % 1000 == 0):
+                            values["funding_interval_seconds"] = delta_ms // 1000
                     except (ValueError, TypeError, OverflowError):
                         pass
                 elif kind == Kind.OPEN_INTEREST:
@@ -114,7 +121,8 @@ def fetch_public_context(inst: str, market: Market, *, cutoff: datetime | None =
     import httpx
     responses = {}
     with httpx.Client(base_url="https://www.okx.com", timeout=8.0, follow_redirects=False,
-                      trust_env=False, transport=transport) as client:
+                      trust_env=False, transport=transport,
+                      headers={"Accept-Encoding": "identity"}) as client:
         for kind in _CONTEXT:
             if market == Market.SPOT and kind != Kind.TICKER:
                 continue
@@ -124,13 +132,15 @@ def fetch_public_context(inst: str, market: Market, *, cutoff: datetime | None =
             try:
                 with client.stream("GET", SOURCES[kind], params=params) as reply:
                     reply.raise_for_status()
+                    if reply.headers.get("Content-Encoding", "identity").strip().lower() != "identity":
+                        raise ValueError("Unexpected content encoding")
                     data = bytearray()
                     for chunk in reply.iter_bytes(chunk_size=8192):
                         data.extend(chunk)
                         if len(data) > 65536:
                             raise ValueError("Oversized response")
                     responses[kind] = json.loads(data)
-            except (httpx.HTTPError, ValueError, OSError):
+            except (httpx.HTTPError, ValueError, OSError, RecursionError):
                 # Do not expose remote body, error string, request headers or exception.
                 continue
     return get_derivatives_context(responses, inst, market, cutoff or datetime.now(timezone.utc),

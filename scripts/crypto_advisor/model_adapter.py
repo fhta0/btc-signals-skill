@@ -27,7 +27,7 @@ class OfflineMockAdapter:
     """Deterministic fixture model: no HTTP, no account, no budget consumption."""
 
     def evaluate(self, ledger: EvidenceLedger) -> ModelResult:
-        if ledger.origin != Origin.FIXTURE:
+        if not isinstance(ledger, EvidenceLedger) or ledger.origin != Origin.FIXTURE:
             raise ValueError("Mock adapter accepts labeled fixtures only")
         claims = []
         for e in ledger.entries:
@@ -47,7 +47,8 @@ class ModelPolicy:
 
     def __post_init__(self):
         # Phase A intentionally cannot be activated by configuration or environment.
-        if self.external_budget_usd != Decimal(0) or self.allow_external_portfolio_summary is not False:
+        if (type(self.external_budget_usd) is not Decimal or not self.external_budget_usd.is_finite()
+                or self.external_budget_usd != Decimal(0) or self.allow_external_portfolio_summary is not False):
             raise ValueError("External model and private summary authorization are disabled in V2.2a")
 
     def run_fixture(self, ledger: EvidenceLedger) -> ModelResult:

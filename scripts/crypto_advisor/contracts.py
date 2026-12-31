@@ -36,7 +36,7 @@ class Origin(StrEnum):
     FIXTURE = "fixture"
 
 
-VERSION = "2.2a.1"
+VERSION = "2.2a.2"
 SOURCES = {
     Kind.CANDLE_15M: "/api/v5/market/candles",
     Kind.CANDLE_1H: "/api/v5/market/candles",
@@ -52,6 +52,18 @@ LIMITATIONS = frozenset({
     "incomplete_input", "no_comparable_prior_oi", "heuristic_not_probability",
     "funding_schedule_may_change", "fixture_not_market_data",
 })
+
+FAILURE_LIMITATIONS = frozenset({
+    "missing_or_invalid", "upstream_unavailable", "not_applicable",
+    "stale_observation", "future_observation", "unconfirmed_bar", "incomplete_input",
+})
+UNAVAILABLE_LIMITATIONS = frozenset({
+    "missing_or_invalid", "upstream_unavailable", "future_observation", "unconfirmed_bar",
+})
+
+
+def metric_not_applicable(kind: Kind, market: Market) -> bool:
+    return market == Market.SPOT and kind in (Kind.FUNDING, Kind.OPEN_INTEREST)
 
 
 def utc(value: str | datetime) -> datetime:
@@ -154,27 +166,37 @@ class ToolEnvelope:
         for key, val in self.values:
             if val is not None and (not isinstance(val, str) or metric_value(key, val) != val):
                 raise ValueError("Invalid numeric payload")
-        if type(self.limitations) is not tuple or any(v not in LIMITATIONS for v in self.limitations):
+        if type(self.limitations) is not tuple or any(type(v) is not str or v not in LIMITATIONS for v in self.limitations):
             raise ValueError("Unknown limitation")
         if tuple(sorted(set(self.limitations))) != self.limitations:
             raise ValueError("Noncanonical limitations")
-        if self.origin == Origin.FIXTURE and "fixture_not_market_data" not in self.limitations:
-            raise ValueError("Fixture must be labeled")
+        limits = set(self.limitations)
+        if (self.origin == Origin.FIXTURE) != ("fixture_not_market_data" in limits):
+            raise ValueError("Fixture label must match origin")
+        not_applicable = metric_not_applicable(self.kind, self.market_type)
+        if ("not_applicable" in limits) != not_applicable:
+            raise ValueError("Metric applicability must match market and kind")
+        if not_applicable and (self.status != Status.UNAVAILABLE
+                               or (limits & FAILURE_LIMITATIONS) != {"not_applicable"}):
+            raise ValueError("Inapplicable metric must be unavailable, not failed")
+        if self.status == Status.OK and limits & FAILURE_LIMITATIONS:
+            raise ValueError("Usable observation cannot carry failure limitations")
+        if (self.status == Status.STALE) != ("stale_observation" in limits):
+            raise ValueError("Stale limitation must match status")
+        if self.status != Status.UNAVAILABLE and limits & UNAVAILABLE_LIMITATIONS:
+            raise ValueError("Unavailable reason conflicts with observation status")
         known = [v is not None for _, v in self.values]
         # A single observation cannot establish OI change; derive it separately from two entries.
         if self.kind == Kind.OPEN_INTEREST and dict(self.values)["oi_change_contracts"] is not None:
             raise ValueError("OI change requires two comparable evidence entries")
         required = [v is not None for k, v in self.values if k != "oi_change_contracts"]
-        if self.kind in (Kind.FUNDING, Kind.OPEN_INTEREST) and self.market_type != Market.SWAP:
-            if self.status != Status.UNAVAILABLE or "not_applicable" not in self.limitations:
-                raise ValueError("Derivative metric unavailable for spot")
         if observed is not None and self.kind in FRAME_SECONDS:
             if observed.microsecond or int(observed.timestamp()) % FRAME_SECONDS[self.kind]:
                 raise ValueError("Unaligned candle close")
         stale = observed is not None and cutoff - observed > max_age(self.kind)
         if self.status == Status.UNAVAILABLE:
-            if observed is not None or any(known) or not self.limitations:
-                raise ValueError("Unavailable data must be null with a limitation")
+            if observed is not None or any(known) or not limits & (UNAVAILABLE_LIMITATIONS | {"not_applicable"}):
+                raise ValueError("Unavailable data must be null with an applicable failure reason")
         elif observed is None or not any(known):
             raise ValueError("Usable evidence requires actual observation and data")
         elif self.status == Status.STALE:
@@ -202,8 +224,10 @@ class ToolEnvelope:
 def metric_value(key: str, value: object) -> str | None:
     if key in {"last", "close", "funding_interval_seconds"}:
         result = numeric(value, positive=True, maximum=86400 if key == "funding_interval_seconds" else None)
-        if key == "funding_interval_seconds" and result is not None and Decimal(result) % 1:
-            return None
+        if key == "funding_interval_seconds" and result is not None:
+            interval = Decimal(result)
+            if interval != interval.to_integral_value():
+                return None
         return result
     if key == "rsi":
         return numeric(value, nonnegative=True, maximum=100)
@@ -223,6 +247,11 @@ def envelope(kind: Kind, inst: str, market: Market, origin: Origin, cutoff: date
     if origin == Origin.FIXTURE:
         limits.add("fixture_not_market_data")
     cleaned = {k: metric_value(k, values.get(k)) for k in fields(kind, inst, market)}
+    not_applicable = metric_not_applicable(kind, market)
+    if not_applicable:
+        # A spot derivative metric is absent by definition, not a failed observation.
+        limits.add("not_applicable")
+        observed = None
     if observed is not None:
         observed = utc(observed)
         if observed > cutoff:
@@ -232,14 +261,12 @@ def envelope(kind: Kind, inst: str, market: Market, origin: Origin, cutoff: date
             observed = None
     if kind == Kind.OPEN_INTEREST:
         cleaned["oi_change_contracts"] = None
-    if kind in (Kind.FUNDING, Kind.OPEN_INTEREST) and market != Market.SWAP:
-        limits.add("not_applicable")
-        observed = None
     if observed is None or not any(v is not None for v in cleaned.values()):
         status = Status.UNAVAILABLE
         cleaned = dict.fromkeys(cleaned)
         observed = None
-        limits.add("missing_or_invalid")
+        if not not_applicable:
+            limits.add("missing_or_invalid")
     elif cutoff - observed > max_age(kind):
         status = Status.STALE
         limits.add("stale_observation")
