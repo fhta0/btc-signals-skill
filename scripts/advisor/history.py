@@ -91,17 +91,21 @@ def normalize(report):
     funding_rows = _rows((snap.get("funding") or {}).get("assets"), ("ccy","bal","availBal","frozenBal"))
     deriv = snap.get("derivatives") or {}
     positions = _rows(deriv.get("positions"), ("instType","instId","posSide","pos","ccy","mgnMode","lever","avgPx","markPx","liqPx","notionalUsd","upl","uplRatio","uTime"))
+    excluded_raw = deriv.get("excluded_position_types", {})
+    excluded_clean = {k:v for k,v in excluded_raw.items()
+                      if k in {"MARGIN","OPTION","SPOT","UNKNOWN"} and type(v) is int and v>0} if isinstance(excluded_raw,dict) else {}
+    # Fail closed even for a hand-authored or inconsistent imported report.
+    exposure_complete = deriv.get("complete") is True and isinstance(excluded_raw,dict) and not excluded_raw
     gross_known = positions is not None and all(dec(r.get("notionalUsd")) is not None for r in positions)
     valid = (snap.get("complete") is True and not snap.get("errors") and raw.get("currency") == "USD"
              and equity is not None and equity > 0 and fresh and spot_rows is not None
              and funding_rows is not None and positions is not None and gross_known
-             and deriv.get("complete") is True)
+             and exposure_complete)
     # Store only allowlisted numeric/account data. No arbitrary upstream error text or secrets.
     clean = {"complete": bool(valid), "valuation":_pick(raw,("currency","timestamp_ms","requested_scope_total","funding_value","trading_value")),
              "spot":{"assets":spot_rows}, "funding":{"assets":funding_rows},
-             "derivatives":{"positions":positions,"complete":deriv.get("complete") is True,
-                            "excluded_position_types":{k:v for k,v in (deriv.get("excluded_position_types") or {}).items()
-                                                       if k in {"MARGIN","OPTION","SPOT","UNKNOWN"} and type(v) is int and v>0}},
+             "derivatives":{"positions":positions,"complete":exposure_complete,
+                            "excluded_position_types":excluded_clean},
              "source_report_complete":snap.get("complete") is True,
              "valuation_fresh":fresh}
     return stamp(observed), stamp(val_time) if val_time else None, text(equity), int(valid), json.dumps(clean,ensure_ascii=False,sort_keys=True,allow_nan=False)
@@ -253,4 +257,5 @@ class History:
             }[gate]
         if level=="unknown":
             result["drawdown_gate"]="unknown_no_new_risk"
+            result["cashflow_adjusted_drawdown_fraction"]=None
         return {"level":level,"reason":reason,"latest":last["observed_at"],"risk":result}

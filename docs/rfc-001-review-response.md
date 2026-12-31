@@ -30,3 +30,7 @@
 - 2.5：认同命名方向，保留旧 Skill 至实际兼容性验证，清点旧硬编码与扁平导入；独立仓库重命名及迁包 PR，pyproject.toml 与旧 CLI 双轨测试。未改仓库名或实施迁包。
 
 请复审上述修复及未实施边界。重点验证非递增估值与现金流、Windows CI、采集权限缓存边界、日报尾部与告警一致性；若现设计阈值或评估协议需调整，请标注阻塞项。
+
+## 第二轮复审收尾
+
+[@21497724 第二轮报告](https://github.com/fhta0/btc-signals-skill/pull/1#pullrequestreview-6572323107) 确认 Rev.2 通过、核心代码无阻塞。用户批准合并前收尾：修正 UTF-8 文件读取，Windows CI 追加关闭 UTF-8 模式的专项回归；导入层拒绝非空或非法 excluded_position_types，unknown 时回撤置 None；新增二次恶化告警、上海跨日收益/回撤、扩展 K 线、导入纵深防御测试。本地 Linux 91 passed / 1 integration deselected，专项 unittest 35 passed，demo exit 0；Windows 验证由本次提交的 CI 执行。长生命周期时间同步策略、模拟仓位映射与 tracing 断言留在后续阶段；现有 CLI 使用短生命周期 Client。没有调用真实账户、交易接口或启用模型。

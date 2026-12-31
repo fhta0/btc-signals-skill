@@ -122,8 +122,10 @@ class HistoryTests(unittest.TestCase):
         with self.create() as h:
             h.record(report(0,1000))
             self.assertEqual(h.risk(START)["risk"]["drawdown_gate"],"unknown_no_new_risk")
+            self.assertIsNone(h.risk(START)["risk"]["cashflow_adjusted_drawdown_fraction"])
             h.record(report(1,1000));h.attest(stamp(START+timedelta(hours=1)),0)
             self.assertEqual(h.risk(START+timedelta(hours=4))["risk"]["drawdown_gate"],"unknown_no_new_risk")
+            self.assertIsNone(h.risk(START+timedelta(hours=4))["risk"]["cashflow_adjusted_drawdown_fraction"])
 
     def test_daily_invalid_tail_and_recovery_alert(self):
         with self.create() as h:
@@ -140,6 +142,47 @@ class HistoryTests(unittest.TestCase):
             self.assertIn("最近有效权益估值(USD)：1000",body)
             self.assertIn("有效快照次数：2",body)
             self.assertIn("观察次数：3",body)
+
+    def test_import_excluded_exposure_fails_closed(self):
+        with self.create() as h:
+            h.record(report(0,1000))
+            for hour,excluded in enumerate(({"OPTION":1},{"unexpected":1},["MARGIN"],None),1):
+                raw=report(hour,1000)
+                raw["account"]["derivatives"]["excluded_position_types"]=excluded
+                h.record(raw)
+                row=h.series()[-1]
+                self.assertFalse(row["valid"])
+                self.assertFalse(row["account"]["derivatives"]["complete"])
+                self.assertEqual(h.risk(START+timedelta(hours=hour))["level"],"unknown")
+            self.assertEqual(h.series()[1]["account"]["derivatives"]["excluded_position_types"],{"OPTION":1})
+
+    def test_risk_breach_recovery_second_breach(self):
+        with self.create() as h:
+            h.record(report(0,1000))
+            for hour,equity in ((1,800),(2,1000),(3,800)):
+                h.record(report(hour,equity))
+                when=START+timedelta(hours=hour)
+                h.attest(stamp(when),0)
+                self.assertTrue(queue_risk(h,when))
+                self.assertFalse(queue_risk(h,when))
+            rows=drafts(h)
+            self.assertEqual(len(rows),3)
+            self.assertEqual(len({r["event_key"] for r in rows}),3)
+            for r,level in zip(rows,("breach","within_band","breach")):
+                self.assertIn("风险等级："+level,r["body"])
+
+    def test_daily_shanghai_boundary_and_values(self):
+        with self.create() as h:
+            # Shanghai Jan 1 is Dec 31 16:00 UTC through Jan 1 16:00 UTC.
+            for hour,equity in ((-9,1000),(-8,1100),(15,900),(16,2000)):
+                h.record(report(hour,equity))
+                if hour!=-9:h.attest(stamp(START+timedelta(hours=hour)),0)
+            self.assertTrue(queue_daily(h,"2025-01-01","Asia/Shanghai",START+timedelta(days=2)))
+            body=drafts(h)[-1]["body"]
+            self.assertIn("观察次数：2",body)
+            self.assertIn("最近有效权益估值(USD)：900",body)
+            self.assertIn("观测点之间经核实现金流调整收益比例：-0.1",body)
+            self.assertIn("自可验证历史起点最大观测回撤：0.181818",body)
 
     def test_failed_database_initialization_cleans_new_file(self):
         with patch("advisor.history.SCHEMA","INVALID SQL"):
@@ -166,7 +209,7 @@ class HistoryTests(unittest.TestCase):
             self.assertEqual(main(prefix+["queue","--risk"]),0)
             self.assertEqual(main(prefix+["export","--kind","outbox","--output",str(output)]),0)
         self.assertNotIn("123456789",stdout.getvalue())
-        result=json.loads(output.read_text())
+        result=json.loads(output.read_text(encoding="utf-8"))
         self.assertEqual(result["records"][0]["kind"],"risk")
 
     def test_cli_attest_daily_export_and_no_overwrite(self):

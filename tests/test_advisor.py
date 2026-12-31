@@ -202,6 +202,14 @@ class AdvisorTests(unittest.TestCase):
             original=OKXSource().fetch("BTC-USDT","1h","1d")
             self.assertEqual(original["Close"].tolist(),[100,300])
 
+    def test_confirmed_candles_with_extra_column(self):
+        now=pd.Timestamp.now(tz="UTC").floor("1h")
+        ts=str(int((now-pd.Timedelta(hours=1)).timestamp()*1000))
+        rows=[[ts,"100","100","100","100","1","1","1","1","extra"]]
+        with patch("datasource.okx_source._http_get_json",return_value={"code":"0","data":rows}):
+            data=OKXSource(confirmed_only=True).fetch("BTC-USDT","1h","1d")
+        self.assertEqual(data["Close"].tolist(),[100])
+
     def test_multi_frame_adapter(self):
         def fetch(symbol,interval,period):
             freq={"15m":"15min","1h":"1h","4h":"4h"}[interval]
