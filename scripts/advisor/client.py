@@ -9,6 +9,7 @@ import time
 import httpx
 
 from .config import Config
+from .errors import OKXError
 
 CONFIG = "/api/v5/account/config"
 BALANCE = "/api/v5/account/balance"
@@ -16,10 +17,6 @@ FUNDING = "/api/v5/asset/balances"
 POSITIONS = "/api/v5/account/positions"
 VALUATION = "/api/v5/asset/asset-valuation"
 ALLOWED = frozenset({CONFIG, BALANCE, FUNDING, POSITIONS, VALUATION})
-
-
-class OKXError(RuntimeError):
-    """Sanitized error without request or credential details."""
 
 
 def signature(secret: str, timestamp: str, path: str) -> str:
@@ -37,7 +34,7 @@ class Client:
         self._read_only_verified = False
         self.http = httpx.Client(
             timeout=15, follow_redirects=False, trust_env=False, transport=transport,
-            headers={"User-Agent": "btc-signals-skill-readonly/2.0"}
+            headers={"User-Agent": "crypto-investment-advisor-readonly/2.1"}
         )
 
     def __enter__(self):

@@ -1,8 +1,12 @@
-# Py BTC Signals
+# Crypto Investment Advisor (formerly Py BTC Signals)
 
 **English:** Open-source **Python** toolkit for **Bitcoin** market data (**Yahoo Finance** + **OKX** public API), **technical indicators** (RSI, MACD, Bollinger Bands, moving averages), **multi-strategy trading signals**, and simple **backtesting**. Educational / research only — not investment advice.
 
 开源比特币行情与技术分析工具：**yfinance / OKX** 双数据源、多策略信号、基础回测；与代码实现一致。仅供学习研究，不构成投资建议。
+
+## 项目定位
+
+Crypto Investment Advisor 是只读加密资产研究项目；保留原 BTC Signals 技术指标、信号和回测使用方式。多智能体架构已通过设计复审，尚未实现（[RFC-001 Rev.2](docs/rfc-001-ai-investment-research-agents.md)）。新安装入口仅提供合成演示和公开市场研究，不运行交易、邮件、真实账户或定时任务。原本的交易脚本仅留作历史兼容，不纳入新安装包、Skill 或智能体工具。
 
 ## Advisor V2.0（研究模块）
 
@@ -34,9 +38,21 @@ python scripts/advisor_review.py --market --symbol BTC-USDT --market-type SPOT
 
 `SKILL.md` 内使用 `{baseDir}` 表示技能目录；仓库根目录为 `{baseDir}/../..`。
 
+## 新包安装与兼容
+
+建议使用 Python 3.12 和独立虚拟环境。本阶段不发布到公开 PyPI。
+
+```bash
+python -m pip install -e .
+crypto-advisor --demo
+python -m crypto_advisor --demo
+```
+
+新入口亦支持 `--market`（需公开网络）；原 `python scripts/advisor_review.py --demo`、市场/私人账户 CLI、历史 CLI、旧量化脚本和旧 Skill 目录名不变。私人账户与历史仅使用可信本地源码 checkout，不在安装包新入口提供账户操作。原有 OpenClaw Skill 的名称保持不变，待实际注册验证再另行迁移。详见 [迁移指南](docs/project-migration.md)。
+
 ## 环境要求
 
-- Python 3.10+
+- 新包 Python 3.12+；旧脚本保留原入口
 - 可访问外网（`yfinance` / OKX 数据源）
 
 ## 安装
@@ -50,15 +66,22 @@ pip install -r requirements.txt
 ## 目录结构
 
 ```text
-py-btc-signals/
+crypto-investment-advisor/
 ├── readme.md
 ├── requirements.txt
 ├── pytest.ini
-├── .env.example          # OKX API 配置模板（可选）
+├── pyproject.toml
+├── MANIFEST.in
+├── docs/
+├── tests/
 ├── skills/
 │   └── py_btc_signals/
 │       └── SKILL.md
 └── scripts/
+    ├── crypto_advisor/  # 公开 CLI
+    ├── advisor/         # 共享研究与本地历史模块
+    ├── advisor_review.py
+    ├── advisor_history.py
     ├── datasource/
     │   ├── __init__.py
     │   ├── base.py

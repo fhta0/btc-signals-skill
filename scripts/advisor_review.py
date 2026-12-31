@@ -4,26 +4,15 @@ import argparse
 import json
 import os
 from pathlib import Path
-import re
-import sys
 
-from advisor import account
+from advisor.demo import demo_snapshot
+from advisor.public_cli import add_public_arguments, dispatch_public, report_error
 from advisor.client import Client, OKXError
 from advisor.config import Config
 from advisor.risk import review
 from advisor.snapshot import collect
 
 REPO = Path(__file__).resolve().parent.parent
-
-
-def demo_snapshot():
-    return {
-        "complete": True, "errors": {}, "simulated_example": True,
-        "valuation": account.summary([{"totalBal":"10500","details":{"funding":"2000","trading":"8000","earn":"500"}}]),
-        "spot": account.spot([{"details":[{"ccy":"BTC","spotBal":"0.1","eqUsd":"5500"}]}]),
-        "funding": account.funding([{"ccy":"USDT","bal":"2000","availBal":"2000"}]),
-        "derivatives": account.pnl([{"instType":"SWAP","instId":"BTC-USDT-SWAP","pos":"1","ccy":"USDT","upl":"-75","notionalUsd":"1500"}]),
-    }
 
 
 def check_private_output(output, repo=REPO):
@@ -47,29 +36,15 @@ def private_write(path, payload):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     mode = p.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--demo", action="store_true", help="Offline synthetic example; no network or credentials")
+    add_public_arguments(p, mode)
     mode.add_argument("--account", action="store_true", help="Explicit trusted local read-only private account snapshot")
-    mode.add_argument("--market", action="store_true", help="Public market signals only, no account access")
-    p.add_argument("--symbol", default="BTC-USDT")
-    p.add_argument("--market-type", choices=["SPOT","SWAP"], default="SPOT")
     p.add_argument("--output", type=Path, help="New private JSON file outside repository (required for --account)")
     p.add_argument("--nav", help="Verified current external-cashflow-adjusted NAV (not raw equity)")
     p.add_argument("--peak", help="Verified peak of the same NAV series")
     args = p.parse_args(argv)
     try:
-        if args.demo:
-            snap = demo_snapshot()
-            result = {"mode":"synthetic_example", "account":snap,
-                      "risk":review(snap, "0.92", "1"), "note":"Illustration only, no investment recommendation."}
-            print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
-            return 0
-        if args.market:
-            if not re.fullmatch(r"[A-Z0-9]+-USDT", args.symbol):
-                p.error("Use a BASE-USDT instrument; not a URL.")
-            from advisor.market import analyze
-            result = analyze(args.symbol, args.market_type)
-            print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
-            return 0 if result["complete"] else 2
+        if args.demo or args.market:
+            return dispatch_public(args, p)
         path = check_private_output(args.output)
         # No .env loading, no API auth values in CLI or report.
         config = Config.from_env()
@@ -82,8 +57,7 @@ def main(argv=None):
         print("Private report written to requested local file; no account values printed.")
         return 0 if snap["complete"] else 2
     except (ValueError, OKXError, OSError):
-        print("Advisor stopped: check local configuration, Read-only permissions, network, or output location. No secrets printed.", file=sys.stderr)
-        return 2
+        return report_error()
 
 
 if __name__ == "__main__":

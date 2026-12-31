@@ -1,7 +1,7 @@
 from decimal import Decimal, InvalidOperation
 from collections import defaultdict
 
-from .client import OKXError
+from .errors import OKXError
 
 
 def number(value):
