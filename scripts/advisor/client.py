@@ -37,7 +37,7 @@ class Client:
         self._read_only_verified = False
         self.http = httpx.Client(
             timeout=15, follow_redirects=False, trust_env=False, transport=transport,
-            headers={"User-Agent": "btc-signals-skill-readonly/2.0"}
+            headers={"User-Agent": "crypto-investment-advisor-readonly/2.1"}
         )
 
     def __enter__(self):

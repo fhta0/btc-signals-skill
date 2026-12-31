@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-A Bitcoin quantitative trading analysis toolkit implemented as a Claude Skill (`btc-quant-trader`). Provides BTC price fetching, technical indicator calculation, multi-strategy signal generation, and backtesting. For educational/research use only — not investment advice.
+Crypto Investment Advisor: read-only crypto research with the legacy `py_btc_signals` Skill, public market indicators, and private local research history. New packaged entry point (`crypto-advisor`) only exposes public market and synthetic demo modes; never invoke historical trade executors from the advisor workflow. Multi-agent research is planned, not implemented.
 
 **Python 3.10+ required.** Market data is loaded through a **`DataSource` abstraction** (`scripts/datasource/`). Supported backends:
 

@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "crypto-investment-advisor"
+version = "2.1.1"
+description = "Read-only crypto investment research and portfolio risk tooling"
+readme = "readme.md"
+requires-python = ">=3.12"
+dependencies = [
+  "yfinance>=0.2.28",
+  "pandas>=2.0.0",
+  "numpy>=1.24.0",
+  "httpx>=0.28,<1",
+  "tzdata>=2024.1",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8.0.0", "matplotlib>=3.7.0"]
+
+[project.scripts]
+crypto-advisor = "crypto_advisor.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "scripts"}
+packages = ["crypto_advisor", "advisor", "datasource"]
+py-modules = ["fetch_price", "indicators", "signal_generator"]
