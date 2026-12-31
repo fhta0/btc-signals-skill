@@ -53,6 +53,11 @@ def contracts(rows):
 
 def pnl(rows):
     items = contracts(rows)
+    excluded = defaultdict(int)
+    for r in rows:
+        if r.get("instType") not in ("SWAP", "FUTURES") and number(r.get("pos")) != 0:
+            kind=r.get("instType")
+            excluded[kind if kind in ("MARGIN","OPTION","SPOT") else "UNKNOWN"] += 1
     totals = defaultdict(Decimal)
     missing = []
     for r in items:
@@ -66,7 +71,8 @@ def pnl(rows):
         "pnl_by_margin_currency": {k: decimal_text(v) for k, v in sorted(totals.items())},
         "positions": items,
         "missing_pnl_positions": missing,
-        "complete": not missing,
+        "complete": not missing and not excluded and all(number(r.get("pos")) is not None and number(r.get("notionalUsd")) is not None for r in items),
+        "excluded_position_types": dict(sorted(excluded.items())),
         "note": "Mark-price unrealized contract P&L only, not realized P&L. Different currencies are never summed.",
     }
 

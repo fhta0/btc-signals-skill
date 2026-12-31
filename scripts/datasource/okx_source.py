@@ -171,7 +171,7 @@ class OKXSource(DataSource):
             if t < start_ms:
                 continue
             # Advisor mode only: require exchange-confirmed closed candles.
-            if self.confirmed_only and (len(r) != 9 or r[8] != "1"):
+            if self.confirmed_only and (len(r) < 9 or r[8] != "1"):
                 continue
             if t in seen:
                 continue

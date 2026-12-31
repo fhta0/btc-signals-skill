@@ -25,7 +25,7 @@ from advisor_review import check_private_output, demo_snapshot, main, private_wr
 from datasource.okx_source import OKXSource
 
 
-def mock_client(permissions="read_only", fail=None):
+def mock_client(permissions="read_only", fail=None, calls=None):
     data = {
         CONFIG:[{"perm":permissions}],
         BALANCE:[{"details":[{"ccy":"BTC","spotBal":"0.1"}]}],
@@ -34,6 +34,7 @@ def mock_client(permissions="read_only", fail=None):
         VALUATION:[{"totalBal":"1100","details":{"funding":"100","trading":"900","earn":"100"}}],
     }
     def reply(request):
+        if calls is not None: calls.append(request.url.path)
         assert request.method == "GET"
         assert request.url.host == "www.okx.com"
         if request.url.path.endswith("/time"):
@@ -89,6 +90,85 @@ class AdvisorTests(unittest.TestCase):
         rows=[{"instType":"SWAP","pos":"1","ccy":"USDT","upl":"6"},
               {"instType":"FUTURES","pos":"1","ccy":"BTC","upl":"0.1"}]
         self.assertEqual(account.pnl(rows)["pnl_by_margin_currency"],{"BTC":"0.1","USDT":"6"})
+
+    def test_capture_permission_checked_once_and_rechecked(self):
+        calls=[]
+        with mock_client(calls=calls) as c:
+            collect(c);collect(c)
+            self.assertEqual(calls.count(CONFIG),2)
+            self.assertEqual(calls.count("/api/v5/public/time"),2)
+            c.balances()
+            self.assertEqual(calls.count(CONFIG),3)
+
+    def test_config_validation_and_redaction(self):
+        for host in ("evil.invalid","www.okx.com/evil"):
+            with self.assertRaises(ValueError):Config("key","secret","pass",host)
+        with self.assertRaises(ValueError):Config("key\r\nX: test","secret","pass","www.okx.com")
+        config=Config("fixture-key","fixture-secret","fixture-pass","www.okx.com")
+        self.assertNotIn("fixture",repr(config))
+        with patch.dict(os.environ,{},clear=True):
+            with self.assertRaises(ValueError):Config.from_env()
+        with patch.dict(os.environ,{"OKX_API_KEY":"k","OKX_API_SECRET":"s","OKX_API_PASSPHRASE":"p","OKX_API_HOST":"www.okx.com","OKX_DEMO":"bad"},clear=True):
+            with self.assertRaises(ValueError):Config.from_env()
+
+    def test_time_sync_demo_header_and_sanitized_errors(self):
+        calls=[]
+        def handler(req):
+            calls.append(req.url.path)
+            if req.url.path.endswith("/time"):
+                self.assertNotIn("OK-ACCESS-KEY",req.headers)
+                return httpx.Response(200,json={"code":"0","data":[{"ts":"1700000000000"}]})
+            self.assertEqual(req.headers["x-simulated-trading"],"1")
+            self.assertTrue(req.headers["OK-ACCESS-TIMESTAMP"].startswith("2023-11-14"))
+            if req.url.path==CONFIG:
+                return httpx.Response(200,json={"code":"0","data":[{"perm":"read_only"}]})
+            if req.url.path==BALANCE:
+                return httpx.Response(302,headers={"Location":"https://evil.invalid"})
+            return httpx.Response(200,json={"code":"50011","msg":"fixture-secret","data":[]})
+        with Client(Config("k","s","p","www.okx.com",True),httpx.MockTransport(handler)) as c:
+            with self.assertRaises(OKXError):c._get(BALANCE,{"ccy":"BTC"})
+            with self.assertRaises(OKXError):c.balances()
+            with self.assertRaises(OKXError) as err:c.funding()
+            self.assertNotIn("fixture-secret",str(err.exception))
+            self.assertIn("50011",str(err.exception))
+        self.assertEqual(calls.count("/api/v5/public/time"),1)
+
+    def test_unsupported_and_missing_exposure_fail_closed(self):
+        for row in ({"instType":"OPTION","pos":"1"},{"instType":"MARGIN","pos":""},
+                    {"instType":"SWAP","pos":"1","ccy":"USDT","upl":"0"},
+                    {"instType":"SWAP","pos":"","ccy":"USDT","upl":"0","notionalUsd":"10"}):
+            snap=demo_snapshot();snap["derivatives"]=account.pnl([row])
+            self.assertFalse(snap["derivatives"]["complete"])
+            self.assertEqual(review(snap,"1","1")["drawdown_gate"],"unknown_no_new_risk")
+        self.assertTrue(account.pnl([{"instType":"OPTION","pos":"0"}])["complete"])
+        with self.assertRaises(OKXError):account.spot([{"details":{}}])
+
+    def test_bad_nav_inputs(self):
+        for nav,peak in (("2","1"),("1","0"),("NaN","1"),("1","Inf")):
+            self.assertEqual(review(demo_snapshot(),nav,peak)["drawdown_gate"],"unknown_no_new_risk")
+
+    def test_market_bad_candles(self):
+        for count,old,flat in ((30,False,False),(100,True,False),(100,False,True)):
+            def fetch(symbol,interval,period):
+                freq={"15m":"15min","1h":"1h","4h":"4h"}[interval]
+                end=pd.Timestamp.now(tz="UTC").floor(freq)-pd.Timedelta(freq)
+                if old:end-=pd.Timedelta(days=1)
+                idx=pd.date_range(end=end,periods=count,freq=freq)
+                close=[100 if flat else 100+i for i in range(count)]
+                return pd.DataFrame({"Open":close,"High":close,"Low":close,"Close":close,"Volume":[1]*count},index=idx)
+            with patch("advisor.market.OKXSource.fetch",side_effect=fetch):
+                self.assertFalse(analyze("BTC-USDT","SPOT")["complete"])
+
+    def test_account_cli_no_sensitive_stdout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output=Path(tmp)/"mock-report.json"
+            conf=Config("test-only","fixture","fixture-pass","www.okx.com")
+            with patch.dict(os.environ,{},clear=True),patch("advisor_review.Config.from_env",return_value=conf),patch("advisor_review.Client",side_effect=lambda _:mock_client()),redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(main(["--account","--output",str(output)]),0)
+            self.assertNotIn("1000",out.getvalue())
+            self.assertNotIn("fixture",output.read_text(encoding="utf-8"))
+        with self.assertRaises(SystemExit):
+            main(["--market","--symbol","https://invalid"])
 
     def test_demo_no_network(self):
         with patch("advisor_review.Client",side_effect=AssertionError("network")), redirect_stdout(io.StringIO()) as out:

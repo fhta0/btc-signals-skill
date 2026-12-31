@@ -99,7 +99,9 @@ def normalize(report):
     # Store only allowlisted numeric/account data. No arbitrary upstream error text or secrets.
     clean = {"complete": bool(valid), "valuation":_pick(raw,("currency","timestamp_ms","requested_scope_total","funding_value","trading_value")),
              "spot":{"assets":spot_rows}, "funding":{"assets":funding_rows},
-             "derivatives":{"positions":positions,"complete":deriv.get("complete") is True},
+             "derivatives":{"positions":positions,"complete":deriv.get("complete") is True,
+                            "excluded_position_types":{k:v for k,v in (deriv.get("excluded_position_types") or {}).items()
+                                                       if k in {"MARGIN","OPTION","SPOT","UNKNOWN"} and type(v) is int and v>0}},
              "source_report_complete":snap.get("complete") is True,
              "valuation_fresh":fresh}
     return stamp(observed), stamp(val_time) if val_time else None, text(equity), int(valid), json.dumps(clean,ensure_ascii=False,sort_keys=True,allow_nan=False)
@@ -117,16 +119,17 @@ class History:
                 raise ValueError("Create history by importing a snapshot first")
             fd = os.open(p,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
             os.close(fd)
-        self.db = sqlite3.connect(str(p),timeout=10)
-        self.db.row_factory=sqlite3.Row
+        self.db = None
         try:
+            self.db = sqlite3.connect(str(p),timeout=10)
+            self.db.row_factory=sqlite3.Row
             self.db.execute("PRAGMA foreign_keys = ON")
             if not existed:
                 self.db.execute("PRAGMA journal_mode = DELETE")
-                self.db.executescript(SCHEMA)
-                with self.db:
-                    self.db.executemany("INSERT INTO metadata VALUES (?,?)", [
-                        ("version","1"),("scope",scope),("environment",environment)])
+                self.db.executescript("BEGIN IMMEDIATE;\n"+SCHEMA)
+                self.db.executemany("INSERT INTO metadata VALUES (?,?)", [
+                    ("version","1"),("scope",scope),("environment",environment)])
+                self.db.commit()
             # Never initialize or change an unrelated existing SQLite database.
             meta=dict(self.db.execute("SELECT name,value FROM metadata"))
             if meta.get("version") != "1" or meta.get("scope") != scope or meta.get("environment") not in {"real","simulated"}:
@@ -134,8 +137,11 @@ class History:
             if environment is not None and meta["environment"] != environment:
                 raise ValueError("Cannot mix live and simulated accounts")
             self.environment=meta["environment"]
-        except Exception:
-            self.db.close()
+        except BaseException:
+            if self.db is not None:
+                self.db.close()
+            if not existed:
+                p.unlink(missing_ok=True)
             raise
 
     def __enter__(self):
@@ -150,6 +156,11 @@ class History:
         row=normalize(report)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            prior=self.db.execute("SELECT valuation_at FROM snapshots WHERE valid=1 AND observed_at<? ORDER BY observed_at DESC LIMIT 1",(row[0],)).fetchone()
+            if row[3] and prior and row[1] <= prior[0]:
+                clean=json.loads(row[4]); clean["complete"]=False
+                clean["valuation_time_nonincreasing"]=True
+                row=(*row[:3],0,json.dumps(clean,ensure_ascii=False,sort_keys=True,allow_nan=False))
             existing=self.db.execute("SELECT * FROM snapshots WHERE observed_at=?",(row[0],)).fetchone()
             if existing:
                 if tuple(existing)==row:
@@ -168,10 +179,13 @@ class History:
             raise ValueError("Nonzero flow requires verified end-boundary valuation")
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            row=self.db.execute("SELECT valid,valuation_at FROM snapshots WHERE observed_at=?",(when,)).fetchone()
+            row=self.db.execute("SELECT valid,valuation_at,equity_usd FROM snapshots WHERE observed_at=?",(when,)).fetchone()
             prior=self.db.execute("SELECT valid,valuation_at FROM snapshots WHERE observed_at<? AND valid=1 ORDER BY observed_at DESC LIMIT 1",(when,)).fetchone()
             if not row or not row[0] or not prior or row[1]<=prior[1]:
                 raise ValueError("Attestation requires increasing valuation times and previous valid observation")
+            equity=dec(row[2])
+            if equity is None or equity-flow<=0:
+                raise ValueError("Cash-flow-adjusted ending equity must be positive")
             existing=self.db.execute("SELECT net_flow_usd,timing FROM flow_attestations WHERE observed_at=?",(when,)).fetchone()
             timing="no_external_flows" if flow==0 else "verified_end_boundary"
             if existing:
@@ -201,7 +215,7 @@ class History:
                     if not chain_broken:
                         flow=dec(r["net_flow_usd"])
                         old=dec(prev_valid["equity_usd"])
-                        if flow is None or equity-flow<=0 or old is None or old<=0 or r["valuation_at"]<=prev_valid["valuation_at"]:
+                        if flow is None or equity is None or equity-flow<=0 or old is None or old<=0 or r["valuation_at"]<=prev_valid["valuation_at"]:
                             chain_broken=True
                         else:
                             nav=nav*(equity-flow)/old
@@ -237,4 +251,6 @@ class History:
                 "warning_no_risk_increase":("warning","drawdown_warning"),
                 "within_drawdown_band_other_checks_required":("within_band","other_risk_checks_still_required"),
             }[gate]
+        if level=="unknown":
+            result["drawdown_gate"]="unknown_no_new_risk"
         return {"level":level,"reason":reason,"latest":last["observed_at"],"risk":result}

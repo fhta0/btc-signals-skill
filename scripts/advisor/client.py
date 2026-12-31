@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import base64
 import hashlib
 import hmac
@@ -31,6 +32,9 @@ class Client:
         self.config = config
         self._time_offset = 0.0
         self._synced = False
+        self._sync_attempted = False
+        self._capture_active = False
+        self._read_only_verified = False
         self.http = httpx.Client(
             timeout=15, follow_redirects=False, trust_env=False, transport=transport,
             headers={"User-Agent": "btc-signals-skill-readonly/2.0"}
@@ -44,8 +48,8 @@ class Client:
 
     def _timestamp(self):
         # Public time endpoint: never sends authentication headers.
-        if not self._synced:
-            self._synced = True
+        if not self._synced and not (self._capture_active and self._sync_attempted):
+            self._sync_attempted = True
             try:
                 before = time.time()
                 response = self.http.get("https://" + self.config.host + "/api/v5/public/time")
@@ -54,6 +58,7 @@ class Client:
                     payload = response.json()
                     if payload.get("code") == "0":
                         self._time_offset = int(payload["data"][0]["ts"]) / 1000 - (before + after) / 2
+                        self._synced = True
             except (httpx.HTTPError, ValueError, TypeError, KeyError, IndexError, AttributeError):
                 pass  # Fall back to UTC system clock; OKX rejects stale signatures.
         return datetime.fromtimestamp(time.time() + self._time_offset, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -94,11 +99,30 @@ class Client:
             raise OKXError("Unexpected OKX data format.")
         return data
 
+    @contextmanager
+    def capture(self):
+        """One permission check per bounded capture; never reuse across captures."""
+        if self._capture_active:
+            raise OKXError("Nested capture is not supported.")
+        self._capture_active = True
+        self._read_only_verified = False
+        self._sync_attempted = False
+        try:
+            self.assert_read_only()
+            yield
+        finally:
+            self._capture_active = False
+            self._read_only_verified = False
+
     def assert_read_only(self):
+        if self._capture_active and self._read_only_verified:
+            return
         rows = self._get(CONFIG)
         raw = rows[0].get("perm") if len(rows) == 1 else None
         if not isinstance(raw, str) or {p.strip() for p in raw.split(",")} != {"read_only"}:
             raise OKXError("API permissions could not be verified as Read-only. Access refused.")
+        if self._capture_active:
+            self._read_only_verified = True
 
     def balances(self):
         self.assert_read_only()

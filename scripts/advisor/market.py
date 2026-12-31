@@ -33,7 +33,7 @@ def analyze(symbol, market_type):
             signal = SignalGenerator().generate(instrument, indicators)
             if not math.isfinite(float(signal["total_score"])):
                 raise ValueError("Invalid indicator score")
-            signal.update(indicators=indicators, bar_end_utc=bar_end.isoformat(),
+            signal.update(indicators=indicators, timestamp=bar_end.isoformat(), bar_end_utc=bar_end.isoformat(),
                           score_note="Legacy equal-weight heuristic, not a probability or trade instruction",
                           candle_confirmed=True)
             json.dumps(signal, allow_nan=False)

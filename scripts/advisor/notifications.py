@@ -1,6 +1,6 @@
 """Prepare private email drafts in a durable outbox; never send email."""
 from datetime import date, datetime, time, timedelta, timezone
-from uuid import uuid4
+from hashlib import sha256
 from zoneinfo import ZoneInfo
 
 from .history import now_utc, stamp, utc
@@ -15,10 +15,10 @@ def _enqueue(history,event_key,kind,subject,body,now):
 
 def queue_risk(history,now=None):
     now=now or now_utc()
-    status=history.risk(now)
-    current=status["level"]+":"+status["reason"]
     with history.db:
         history.db.execute("BEGIN IMMEDIATE")
+        status=history.risk(now)
+        current=status["level"]+":"+status["reason"]
         state=history.db.execute("SELECT value FROM alert_state WHERE name='risk'").fetchone()
         prior=state[0] if state else None
         if prior==current:
@@ -37,7 +37,9 @@ def queue_risk(history,now=None):
             "已验证当前回撤比例："+str(r.get("cashflow_adjusted_drawdown_fraction") if status["level"]!="unknown" else None),
             "旧状态："+str(prior), "回撤分级为拟议研究规则，不保证实际最大损失。",
             "如数据缺失或风险升高，复核账户及资金流；不自动执行任何交易。"])
-        return _enqueue(history,"risk:"+uuid4().hex,"risk",title,body,now)
+        # Same snapshot and transition are idempotent, including concurrent callers.
+        key=sha256(repr((status["latest"],prior,current)).encode()).hexdigest()
+        return _enqueue(history,"risk:"+key,"risk",title,body,now)
 
 
 def daily_summary(history,day,zone="Asia/Shanghai",now=None):
@@ -51,8 +53,8 @@ def daily_summary(history,day,zone="Asia/Shanghai",now=None):
     samples=history.series()
     today=[r for r in samples if start<=utc(r["observed_at"])<end]
     before=[r for r in samples if utc(r["observed_at"])<start]
-    prev=before[-1] if before else None
-    last=today[-1] if today else None
+    prev=next((r for r in reversed(before) if r["valid"]),None)
+    last=next((r for r in reversed(today) if r["valid"]),None)
     a=dec(prev["nav"]) if prev else None
     b=dec(last["nav"]) if last else None
     ret=(b/a-1) if a is not None and a>0 and b is not None else None
@@ -63,7 +65,8 @@ def daily_summary(history,day,zone="Asia/Shanghai",now=None):
         "有效快照次数："+str(sum(r["valid"] for r in today)),
         "间隔超2小时的观测："+str(sum(r["gap_gt_2h"] for r in today)),
         "首个比较基准："+str(prev["observed_at"] if prev else None),
-        "末次观察："+str(last["observed_at"] if last else None),
+        "末次观察："+str(today[-1]["observed_at"] if today else None),
+        "末次有效观察："+str(last["observed_at"] if last else None),
         "最近有效权益估值(USD)："+str(last["equity_usd"] if last and last["valid"] else None),
         "观测点之间经核实现金流调整收益比例："+str(text(ret)),
         "自可验证历史起点最大观测回撤："+str(last["max_drawdown_observed"] if last else None),
@@ -74,9 +77,9 @@ def daily_summary(history,day,zone="Asia/Shanghai",now=None):
 
 def queue_daily(history,day,zone="Asia/Shanghai",now=None):
     now=now or now_utc()
-    body=daily_summary(history,day,zone,now)
     with history.db:
         history.db.execute("BEGIN IMMEDIATE")
+        body=daily_summary(history,day,zone,now)
         return _enqueue(history,"daily:"+zone+":"+date.fromisoformat(day).isoformat(),
                         "daily","加密货币账户每日研究摘要 "+day,body,now)
 

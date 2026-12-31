@@ -22,7 +22,7 @@ def review(snapshot, nav=None, peak=None):
     equity = dec(valuation.get("requested_scope_total"))
     positions = (snapshot.get("derivatives") or {}).get("positions")
     gross = None
-    if isinstance(positions, list):
+    if isinstance(positions, list) and (snapshot.get("derivatives") or {}).get("complete") is True and all(isinstance(r,dict) for r in positions):
         values = [dec(r.get("notionalUsd")) for r in positions]
         if all(x is not None for x in values):
             gross = sum((abs(x) for x in values), Decimal(0))

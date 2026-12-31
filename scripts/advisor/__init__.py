@@ -1,1 +1,1 @@
-"""Read-only OKX MCP integration."""
+"""Read-only OKX advisor integration."""

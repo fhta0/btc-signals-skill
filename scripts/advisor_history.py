@@ -36,6 +36,7 @@ def main(argv=None):
             path=private_path(args.snapshot,REPO,must_exist=True)
             with path.open(encoding="utf-8") as f:
                 report=json.load(f)
+            # Validate before creating a database; record revalidates under its own contract.
             normalize(report)
             with History(args.db,args.scope,report.get("account_environment")) as h:
                 h.record(report)
