@@ -23,6 +23,7 @@ MODULES = {
     "crypto_advisor/data_quality.py",
     "crypto_advisor/model_adapter.py", "crypto_advisor/research_demo.py",
     "crypto_advisor/agents.py", "crypto_advisor/agent_schema.py",
+    "crypto_advisor/provider.py", "crypto_advisor/provider_budget.py", "crypto_advisor/evaluation.py",
     "advisor/__init__.py", "advisor/account.py", "advisor/client.py", "advisor/config.py",
     "advisor/demo.py", "advisor/errors.py", "advisor/history.py", "advisor/market.py",
     "advisor/notifications.py", "advisor/public_cli.py", "advisor/risk.py", "advisor/snapshot.py",
@@ -106,6 +107,7 @@ with redirect_stdout(io.StringIO()):
     assert main(["--research-demo"]) == 0
     assert main(["--agent-demo", "single"]) == 0
     assert main(["--agent-demo", "team"]) == 0
+    assert main(["--evaluation-demo"]) == 0
 assert "advisor.client" not in sys.modules and "httpx" not in sys.modules and "advisor.market" not in sys.modules
 import crypto_advisor, advisor, datasource
 for package in (crypto_advisor, advisor, datasource):
