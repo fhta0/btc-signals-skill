@@ -35,3 +35,27 @@ PR #2 merged after [review of 4058ec9](https://github.com/fhta0/crypto-investmen
 - [ ] Before any authorized live experiment, confirm snapshot schema, count
   endpoint charges, pricing/retention and actual vendor billing. No live test
   or paid call in this PR. Cancellation cannot guarantee server termination.
+
+
+## PR #5 second review (merged at 070200d, reviewed 5b1df99)
+
+These are accepted non-blocking observations, not changed in the approved merge.
+
+- [ ] Validate the calendar date of pinned provider model IDs; add invalid calendar
+  date (e.g. 2025-99-99) negative tests.
+- [ ] Before sharing the breaker across additional adapters, introduce unique
+  slot lease tokens for enter/abort/finish, reject stale/double release; current
+  single-adapter internal ownership is unchanged.
+- [ ] Recursively assert nested outbound strict object required/additionalProperties
+  and add an over-128-character rejection test for full local validation.
+
+## V2.3 offline replay follow-up
+
+- [ ] Independently authorize real forward data receipt/clock attestation and
+  frozen prediction collection before claiming empirical return. The virtual
+  clock and caller-supplied retrospective stances are not evidence of blindness.
+- [ ] Actual cashflow/bill ingestion and external-account NAV reconciliation,
+  live funding settlement schedules/contract multipliers/liquidation and
+  private deployment gates remain separate; never infer them from replay.
+- [ ] Add independently retained journal tail checkpoints and verified private
+  backup/restore; in-file hash chains are not tamper-proof against the file owner.
