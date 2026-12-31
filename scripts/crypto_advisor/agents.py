@@ -11,7 +11,7 @@ import time
 from typing import Protocol
 import re
 
-from .agent_schema import Stage, SCHEMA_VERSION, response_schema, validated_response
+from .agent_schema import MAX_CLAIMS, Stage, SCHEMA_VERSION, response_schema, validated_response
 from .contracts import Kind, Market, Origin, Status, canonical
 from .evidence import EvidenceLedger, publication_gate
 
@@ -78,8 +78,9 @@ class RunPolicy:
             raise ValueError("Invalid run policy")
         if self.allow_external:
             if (self.budget_usd <= 0 or not _money(self.input_price_per_million)
-                    or not _money(self.output_price_per_million)):
-                raise ValueError("Explicit positive budget and known pricing required")
+                    or not _money(self.output_price_per_million)
+                    or (self.input_price_per_million == 0 and self.output_price_per_million == 0)):
+                raise ValueError("Explicit positive budget and at least one positive known price required")
         elif self.budget_usd != 0 or self.input_price_per_million is not None or self.output_price_per_million is not None:
             raise ValueError("External policy disabled")
 
@@ -104,12 +105,16 @@ class Budget:
         self._lock = Lock()
 
     @property
+    def limit(self):
+        return self._limit
+
+    @property
     def used(self):
         with self._lock:
             return self._used
 
     def _reserve(self, amount):
-        if type(amount) is not Decimal or not amount.is_finite() or amount < 0:
+        if type(amount) is not Decimal or not amount.is_finite() or amount <= 0:
             raise ValueError("Invalid reservation")
         with self._lock, localcontext() as ctx:
             ctx.prec = 60
@@ -143,7 +148,7 @@ class FixtureAdapter:
                                            unit=e["units"][field], as_of_utc=e["as_of_utc"],
                                            instrument=e["instrument"], market_type=e["market_type"]))
                         break
-        result = {"stage": request.stage.value, "claims": claims[:32],
+        result = {"stage": request.stage.value, "claims": claims[:MAX_CLAIMS],
                   "thesis": "range_bound", "challenge": "costs_unverified",
                   "support_claim_indexes": [0], "contrary_claim_indexes": []}
         if request.stage == Stage.BLIND:
@@ -167,16 +172,23 @@ def _bounded_call(adapter, request):
 
     def invoke():
         try:
-            q.put(adapter.invoke(request))
+            q.put(("ok", adapter.invoke(request)))
+        except TimeoutError:
+            q.put(("timeout", None))
         except BaseException:
-            q.put(None)
+            q.put(("error", None))
 
     worker = Thread(target=invoke, daemon=True)
     worker.start()
     try:
-        return q.get(timeout=request.timeout_seconds)
+        status, reply = q.get(timeout=request.timeout_seconds)
     except Empty:
         raise TimeoutError("Stage timeout") from None
+    if status == "timeout":
+        raise TimeoutError("Stage timeout") from None
+    if status != "ok":
+        raise ValueError("Adapter failed") from None
+    return reply
 
 
 def _coverage(ledger):
@@ -185,7 +197,10 @@ def _coverage(ledger):
     for e in ledger.entries:
         item = e.envelope
         scopes.setdefault((item.instrument, item.market_type), set()).add(item.kind)
-    return bool(scopes) and len(scopes) <= 4 and all(kinds == set(Kind) for kinds in scopes.values())
+    # The final schema requires a claim for every usable envelope. Refuse an
+    # impossible run before any adapter call, even though the ledger accepts 64.
+    return (bool(scopes) and len(scopes) <= 4 and all(kinds == set(Kind) for kinds in scopes.values())
+            and sum(e.envelope.status == Status.OK for e in ledger.entries) <= MAX_CLAIMS)
 
 
 def _claims_for_gate(ledger):
@@ -209,11 +224,12 @@ def run_agents(ledger: EvidenceLedger, *, mode="team", adapter: AgentAdapter | N
         raise ValueError("Invalid policy")
     version = getattr(adapter, "model_version", None)
     external = getattr(adapter, "external", None)
-    if type(version) is not str or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", version) or type(external) is not bool:
-        raise ValueError("Invalid adapter identity")
+    if (type(version) is not str or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", version)
+            or type(external) is not bool or not callable(getattr(adapter, "invoke", None))):
+        raise ValueError("Invalid adapter identity or invoke method")
     # All report status/safety fields are authored by Python, never the model.
     report = {"schema_version": SCHEMA_VERSION, "prompt_version": PROMPT_VERSION,
-              "run_id": ledger.run_id, "cutoff_utc": ledger.cutoff_utc, "origin": ledger.origin.value,
+              "run_id": None, "cutoff_utc": None, "origin": None,
               "mode": mode, "model_version": version, "decision_status": "wait_for_data",
               "risk_state": "unknown_account", "risk_increase_authorized": False,
               "shadow_stance": "abstain", "allowed_options": ["wait"],
@@ -223,11 +239,13 @@ def run_agents(ledger: EvidenceLedger, *, mode="team", adapter: AgentAdapter | N
         ledger.__post_init__()
         for e in ledger.entries:
             e.envelope.__post_init__()
+        # Only validated metadata may enter the public report.
+        report.update(run_id=ledger.run_id, cutoff_utc=ledger.cutoff_utc, origin=ledger.origin.value)
         if not _coverage(ledger) or publication_gate(ledger, _claims_for_gate(ledger)) != "research_only":
             return report
-    except (ValueError, TypeError, AttributeError, KeyError):
+    except (ValueError, TypeError, AttributeError, KeyError, OverflowError):
         return report
-    if (external and (not policy.allow_external or budget is None)
+    if (external and (not policy.allow_external or budget is None or budget.limit <= 0)
             or not external and ledger.origin != Origin.FIXTURE):
         report["reason"] = "adapter_not_authorized"
         return report
@@ -254,6 +272,12 @@ def run_agents(ledger: EvidenceLedger, *, mode="team", adapter: AgentAdapter | N
         if len(payload.encode("ascii")) + len(schema.encode("ascii")) > MAX_REQUEST_BYTES:
             report["reason"] = "request_limit"
             break
+        # Serialization also consumes the total run deadline. Recompute before
+        # reserving or invoking an adapter; no work starts after expiration.
+        remaining = policy.run_seconds - (time.monotonic() - start)
+        if remaining <= 0:
+            report["reason"] = "timeout"
+            break
         reservation = Decimal(0)
         if external:
             reservation = policy.cost(policy.max_input_tokens, policy.max_output_tokens)
@@ -271,7 +295,7 @@ def run_agents(ledger: EvidenceLedger, *, mode="team", adapter: AgentAdapter | N
             reply = _bounded_call(adapter, request)
             if time.monotonic() - before > request.timeout_seconds or time.monotonic() - start > policy.run_seconds:
                 raise TimeoutError("Deadline exceeded")
-            if (type(reply) is not StageReply or type(reply.input_tokens) is not int or
+            if (type(reply) is not StageReply or type(reply.content) is not str or type(reply.input_tokens) is not int or
                     type(reply.output_tokens) is not int or not 0 <= reply.input_tokens <= policy.max_input_tokens
                     or not 0 <= reply.output_tokens <= policy.max_output_tokens
                     or (external and (not reply.input_tokens or not reply.output_tokens))
@@ -294,6 +318,8 @@ def run_agents(ledger: EvidenceLedger, *, mode="team", adapter: AgentAdapter | N
                 required = {e.evidence_id for e in ledger.entries if e.envelope.status == Status.OK}
                 if not required <= {c.evidence_id for c in claims}:
                     raise ValueError("Incomplete coverage")
+            if time.monotonic() - start > policy.run_seconds:
+                raise TimeoutError("Deadline exceeded")
             outputs[stage] = obj
             report["stages"].append({"stage": stage.value, "status": "validated", "output": obj,
                                      "elapsed_ms": int((time.monotonic() - before) * 1000)})

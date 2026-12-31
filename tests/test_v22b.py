@@ -1,5 +1,12 @@
 """V2.2b offline agent state machine, strict schemas, budget and privacy regressions."""
 from dataclasses import replace
+from datetime import timedelta
+from contextlib import redirect_stderr, redirect_stdout
+from threading import Event
+import socket
+from types import SimpleNamespace
+from unittest.mock import patch
+import io
 from decimal import Decimal
 import json
 from pathlib import Path
@@ -10,9 +17,9 @@ import time
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from crypto_advisor.agent_schema import Stage, response_schema
+from crypto_advisor.agent_schema import MAX_CLAIMS, Stage, response_schema
 from crypto_advisor.agents import Budget, FixtureAdapter, RunPolicy, StageReply, run_agents
-from crypto_advisor.contracts import Kind, Market, Origin, utc
+from crypto_advisor.contracts import Kind, Market, Origin, Status, timestamp, utc
 from crypto_advisor.evidence import EvidenceLedger
 from crypto_advisor.research_demo import demo_ledger
 from crypto_advisor.contracts import envelope
@@ -56,7 +63,9 @@ def reseal(ledger, items, origin=None):
 
 
 def test_contract_version_explicit():
-    assert all(e.envelope.to_dict()["data_version"] == "2.2a.2" for e in demo_ledger().entries)
+    entries = demo_ledger().entries
+    assert entries
+    assert all(e.envelope.to_dict()["data_version"] == "2.2a.2" for e in entries)
 
 
 @pytest.mark.parametrize("mode,stages", [("single", [Stage.SINGLE]),
@@ -265,7 +274,7 @@ def test_agent_cli(mode, encoding, monkeypatch):
     out = json.loads(proc.stdout.decode(encoding))
     assert out["mode"] == mode and out["origin"] == "fixture" and out["risk_increase_authorized"] is False
 
-@pytest.mark.parametrize("support,contrary", [([32], []), ([31], []), ([0], [0]), ([0, 0], []), ([True], []), ([], [0])])
+@pytest.mark.parametrize("support,contrary", [([32], []), ([31], []), ([0], [0]), ([0, 0], []), ([True], []), ([], [0]), ([-1], []), ([0], [1, 1]), ([0], [False]), ([0], [-1])])
 def test_hypothesis_reference_indexes(support, contrary):
     def change(obj):
         obj.update(support_claim_indexes=support, contrary_claim_indexes=contrary)
@@ -300,3 +309,255 @@ def test_run_budget_ceiling_before_next_stage():
     report = run_agents(demo_ledger(), adapter=MeteredSpy(), policy=policy, budget=book)
     assert report["reason"] == "budget_limit" and report["external_model_calls"] == 1
     assert book.used == Decimal("0.000028")
+
+
+# PR #4 review remediation: exercise the actual public runner boundary with
+# synthetic ledgers and fake adapters only, never a real external provider.
+@pytest.mark.parametrize("mode", ["single", "team"])
+@pytest.mark.parametrize("input_price,output_price", [("0", "2"), ("2", "0"), ("2", "3")])
+def test_zero_shared_budget_never_authorizes_external(mode, input_price, output_price):
+    policy = RunPolicy(allow_external=True, budget_usd=Decimal(1),
+                       input_price_per_million=Decimal(input_price),
+                       output_price_per_million=Decimal(output_price))
+    book = Budget()
+    spy = MeteredSpy()
+    result = run_agents(demo_ledger(), mode=mode, adapter=spy, policy=policy, budget=book)
+    assert result["reason"] == "adapter_not_authorized"
+    assert result["external_model_calls"] == 0 and not spy.requests and book.used == book.limit == 0
+
+
+@pytest.mark.parametrize("zero", ["0", "-0", "0E-18"])
+def test_zero_prices_are_not_an_external_budget_bypass(zero):
+    with pytest.raises(ValueError, match="positive"):
+        RunPolicy(allow_external=True, budget_usd=Decimal(1),
+                  input_price_per_million=Decimal(zero), output_price_per_million=Decimal(zero))
+
+
+@pytest.mark.parametrize("input_price,output_price", [("0", "3"), ("2", "0")])
+def test_one_zero_price_still_requires_and_consumes_budget(input_price, output_price):
+    policy = RunPolicy(allow_external=True, budget_usd=Decimal(1),
+                       input_price_per_million=Decimal(input_price),
+                       output_price_per_million=Decimal(output_price),
+                       max_input_tokens=100, max_output_tokens=100)
+    book = Budget(Decimal(1))
+    result = run_agents(demo_ledger(), mode="single", adapter=MeteredSpy(), policy=policy, budget=book)
+    assert result["decision_status"] == "research_only"
+    assert book.used == policy.cost(8, 4) > 0
+    with pytest.raises(AttributeError):
+        book.limit = Decimal(2)
+
+
+def _multi_scope(count, total=None):
+    ledger = demo_ledger()
+    symbols = ("BTC", "ETH", "SOL", "XRP", "DOGE")
+    items = [replace(e.envelope, instrument=f"{symbol}-USDT-SWAP")
+             for symbol in symbols[:count] for e in ledger.entries]
+    # Additional OI samples are distinct, valid and within the current freshness
+    # window; no comparable ticker conflict is introduced.
+    if total is not None:
+        first = next(item for item in items if item.kind == Kind.OPEN_INTEREST)
+        items += [replace(first, as_of_utc=timestamp(utc(first.as_of_utc) - timedelta(seconds=i + 1)))
+                  for i in range(total - len(items))]
+    result = reseal(ledger, items)
+    assert all(e.envelope.status == Status.OK for e in result.entries)
+    return result
+
+
+@pytest.mark.parametrize("mode", ["single", "team"])
+@pytest.mark.parametrize("total", [MAX_CLAIMS + 1, 36, 64])
+def test_impossible_coverage_rejected_before_reservation(mode, total):
+    from crypto_advisor.agents import _claims_for_gate
+    from crypto_advisor.evidence import publication_gate
+    ledger = _multi_scope(4, total)
+    # Prove the intended failure is the new agent cap, not a bad ledger.
+    assert len(ledger.entries) == total
+    assert publication_gate(ledger, _claims_for_gate(ledger)) == "research_only"
+    book, spy = Budget(Decimal(1)), MeteredSpy()
+    result = run_agents(ledger, mode=mode, adapter=spy, policy=external_policy(), budget=book)
+    assert result["reason"] == "data_gate" and result["decision_status"] == "wait_for_data"
+    assert result["external_model_calls"] == 0 and not spy.requests and book.used == 0
+
+
+@pytest.mark.parametrize("mode", ["single", "team"])
+@pytest.mark.parametrize("scopes,total", [(2, 12), (3, 18), (4, 24), (4, MAX_CLAIMS)])
+def test_multi_scope_and_exact_capacity(mode, scopes, total):
+    ledger = _multi_scope(scopes, total)
+    def adjust(req, reply):
+        if req.stage == Stage.CRITIQUE:
+            return mutate_json(reply, lambda o: o.update(unresolved=False))
+        if req.stage in (Stage.SINGLE, Stage.DECISION):
+            return mutate_json(reply, lambda o: o.update(unresolved=False, stance="long"))
+        return reply
+    spy = Spy(adjust)
+    result = run_agents(ledger, adapter=spy, mode=mode)
+    assert result["decision_status"] == "research_only"
+    assert len(result["stages"][-1]["output"]["claims"]) == total
+    assert result["shadow_stance"] == result["stages"][-1]["output"]["stance"] == "abstain"
+
+
+def test_five_scopes_rejected_even_below_claim_capacity():
+    ledger = _multi_scope(5)
+    assert len(ledger.entries) < MAX_CLAIMS
+    spy, book = MeteredSpy(), Budget(Decimal(1))
+    result = run_agents(ledger, adapter=spy, policy=external_policy(), budget=book)
+    assert result["reason"] == "data_gate" and not spy.requests and book.used == 0
+
+
+class TransportTimeout(TimeoutError):
+    """A provider-defined timeout subclass (socket.timeout aliases TimeoutError)."""
+
+
+@pytest.mark.parametrize("error_type", [socket.timeout, TransportTimeout])
+@pytest.mark.parametrize("target", [Stage.RESEARCH, Stage.BLIND, Stage.CRITIQUE, Stage.DECISION])
+def test_adapter_transport_timeout_classified_and_redacted(error_type, target):
+    def fault(req, reply):
+        if req.stage == target:
+            raise error_type("SENSITIVE_TRANSPORT_TIMEOUT")
+        return reply
+    spy, book = MeteredSpy(fault), Budget(Decimal(1))
+    result = run_agents(demo_ledger(), adapter=spy, policy=external_policy(), budget=book)
+    assert result["reason"] == "timeout" and result["decision_status"] == "wait_for_data"
+    assert spy.requests[-1].stage == target
+    completed = len(spy.requests) - 1
+    assert result["external_model_calls"] == completed + 1
+    assert book.used == Decimal("0.0005") + completed * Decimal("0.000028")
+    assert "SENSITIVE_TRANSPORT_TIMEOUT" not in json.dumps(result)
+    assert all("output" not in stage for stage in result["stages"])
+
+
+def test_cross_stage_deadline_converges_to_remaining_runtime():
+    class Delayed(MeteredSpy):
+        def invoke(self, req):
+            if req.stage == Stage.RESEARCH:
+                Event().wait(0.25)
+                return super().invoke(req)
+            self.requests.append(req)
+            Event().wait(3)
+            return StageReply("{}", 1, 1)
+    spy, book = Delayed(), Budget(Decimal(1))
+    before = time.monotonic()
+    result = run_agents(demo_ledger(), adapter=spy, policy=external_policy(stage_seconds=2, run_seconds=1),
+                        budget=book)
+    elapsed = time.monotonic() - before
+    assert result["reason"] == "timeout" and result["external_model_calls"] == 2
+    assert [r.stage for r in spy.requests] == [Stage.RESEARCH, Stage.BLIND]
+    assert 0 < spy.requests[1].timeout_seconds < 0.9
+    assert elapsed < 2.5 and book.used == Decimal("0.000528")
+
+
+@pytest.mark.parametrize("raw", ["null", "[]", "NaN", "Infinity", "-Infinity",
+                                 '{"claims": NaN}', '{"claims": Infinity}'])
+def test_non_object_and_nonstandard_json_rejected(raw):
+    spy = Spy(lambda req, reply: replace(reply, content=raw))
+    result = run_agents(demo_ledger(), mode="single", adapter=spy)
+    assert result["reason"] == "invalid_stage" and result["shadow_stance"] == "abstain"
+
+
+@pytest.mark.parametrize("content", [None, b"{}", {}, [], 1])
+def test_malformed_reply_content_retains_full_reservation(content):
+    spy = MeteredSpy(lambda req, reply: replace(reply, content=content))
+    book = Budget(Decimal(1))
+    result = run_agents(demo_ledger(), adapter=spy, policy=external_policy(), budget=book)
+    assert result["reason"] == "invalid_stage" and result["external_model_calls"] == 1
+    assert book.used == Decimal("0.0005") == Decimal(result["reserved_cost_usd"])
+    assert result["input_tokens"] == result["output_tokens"] == 0
+
+
+@pytest.mark.parametrize("content", ["not JSON SENSITIVE_REPLY", "{}", '{"stage":"research","extra":1}'])
+def test_valid_usage_but_schema_failure_is_settled(content):
+    spy = MeteredSpy(lambda req, reply: replace(reply, content=content))
+    book = Budget(Decimal(1))
+    result = run_agents(demo_ledger(), adapter=spy, policy=external_policy(), budget=book)
+    assert result["reason"] == "invalid_stage" and result["external_model_calls"] == 1
+    assert book.used == Decimal("0.000028") == Decimal(result["reserved_cost_usd"])
+    assert result["input_tokens"] == 8 and result["output_tokens"] == 4
+    assert "SENSITIVE_REPLY" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("field,value", [("origin", "SENSITIVE_ORIGIN"), ("origin", None),
+                                         ("run_id", "SENSITIVE/ID"), ("cutoff_utc", "SENSITIVE_TIME"),
+                                         ("entries", ("SENSITIVE_ENTRY",))])
+def test_corrupt_ledger_metadata_is_not_published(field, value):
+    ledger = demo_ledger()
+    object.__setattr__(ledger, field, value)
+    spy, book = MeteredSpy(), Budget(Decimal(1))
+    result = run_agents(ledger, adapter=spy, policy=external_policy(), budget=book)
+    assert result["reason"] == "data_gate"
+    assert result["run_id"] is result["origin"] is result["cutoff_utc"] is None
+    assert not spy.requests and book.used == 0 and "SENSITIVE" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("invoke", [None, 42, "not callable"])
+def test_malformed_adapter_rejected_before_reservation(invoke):
+    book = Budget(Decimal(1))
+    obj = SimpleNamespace(model_version="invalid-adapter", external=True, invoke=invoke)
+    with pytest.raises(ValueError, match="invoke"):
+        run_agents(demo_ledger(), adapter=obj, policy=external_policy(), budget=book)
+    assert book.used == 0
+
+
+def test_missing_adapter_invoke_rejected_before_reservation():
+    book = Budget(Decimal(1))
+    with pytest.raises(ValueError, match="invoke"):
+        run_agents(demo_ledger(), adapter=SimpleNamespace(model_version="invalid", external=True),
+                   policy=external_policy(), budget=book)
+    assert book.used == 0
+
+
+@pytest.mark.parametrize("mode", ["single", "team"])
+def test_request_byte_limit_rejected_before_reservation(mode, monkeypatch):
+    import crypto_advisor.agents as agents
+    monkeypatch.setattr(agents, "MAX_REQUEST_BYTES", 32)
+    spy, book = MeteredSpy(), Budget(Decimal(1))
+    result = run_agents(demo_ledger(), mode=mode, adapter=spy, policy=external_policy(), budget=book)
+    assert result["reason"] == "request_limit" and not spy.requests and book.used == 0
+    assert result["external_model_calls"] == 0
+
+
+def test_public_team_direction_stays_abstain_even_when_critique_resolved():
+    fixture = demo_ledger()
+    public = reseal(fixture, [replace(e.envelope, origin=Origin.PUBLIC,
+                     limitations=tuple(x for x in e.envelope.limitations if x != "fixture_not_market_data"))
+                     for e in fixture.entries], Origin.PUBLIC)
+    def adjust(req, reply):
+        if req.stage == Stage.CRITIQUE:
+            return mutate_json(reply, lambda o: o.update(unresolved=False))
+        if req.stage == Stage.DECISION:
+            return mutate_json(reply, lambda o: o.update(stance="long", unresolved=False))
+        return reply
+    spy = MeteredSpy(adjust)
+    result = run_agents(public, mode="team", adapter=spy, policy=external_policy(), budget=Budget(Decimal(1)))
+    assert result["decision_status"] == "research_only" and len(spy.requests) == 4
+    assert result["shadow_stance"] == result["stages"][-1]["output"]["stance"] == "abstain"
+    assert result["risk_increase_authorized"] is False
+
+
+@pytest.mark.parametrize("mode", ["single", "team"])
+def test_agent_demo_closed_stdout_pipe(mode):
+    root = Path(__file__).resolve().parents[1]
+    with subprocess.Popen([sys.executable, "-m", "crypto_advisor", "--agent-demo", mode],
+                          cwd=root / "scripts", stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        proc.stdout.close()
+        err = proc.stderr.read()
+        assert proc.wait(timeout=20) == 2
+    assert b"Advisor stopped:" in err and b"Traceback" not in err and b"Exception ignored" not in err
+
+
+@pytest.mark.parametrize("error", [ValueError("SENSITIVE_FIXTURE"), OSError("SENSITIVE_FIXTURE")])
+def test_agent_cli_error_redacted(error):
+    from crypto_advisor.cli import main
+    with patch("crypto_advisor.agents.run_agents", side_effect=error), \
+         redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+        assert main(["--agent-demo", "team"]) == 2
+    assert not out.getvalue() and "Advisor stopped:" in err.getvalue() and "SENSITIVE_FIXTURE" not in err.getvalue()
+
+
+@pytest.mark.parametrize("argv", [["--agent-demo", "invalid"], ["--agent-demo", "team", "--demo"],
+                                 ["--agent-demo", "single", "--research-demo"],
+                                 ["--agent-demo", "team", "--market"]])
+def test_agent_cli_invalid_or_exclusive_modes(argv):
+    from crypto_advisor.cli import main
+    with patch("crypto_advisor.agents.run_agents") as runner, redirect_stderr(io.StringIO()):
+        with pytest.raises(SystemExit) as exc:
+            main(argv)
+    assert exc.value.code == 2 and not runner.called
