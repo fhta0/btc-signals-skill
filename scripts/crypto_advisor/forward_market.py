@@ -1,6 +1,6 @@
 """V2.4 bounded OKX public GET ingestion; no account credentials or model code."""
 from datetime import timedelta
-from decimal import Decimal, localcontext
+from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 import json
 import time
 
@@ -12,6 +12,7 @@ from .shadow import price
 BARS = {Kind.CANDLE_15M: "15m", Kind.CANDLE_1H: "1H", Kind.CANDLE_4H: "4H"}
 _MAX_BODY = 256_000
 _WINDOW = timedelta(minutes=5)
+_INDICATOR_QUANTUM = Decimal("1e-30")
 
 
 def _candles(response, kind, received):
@@ -49,6 +50,7 @@ def _indicators(bars, kind):
         raise ValueError("Missing warm-up candles")
     with localcontext() as ctx:
         ctx.prec = 40
+        ctx.rounding = ROUND_HALF_EVEN
         close = [Decimal(bars[t][1]) for t in times]
         changes = [b-a for a,b in zip(close[-15:],close[-14:])]
         up = sum(max(x, Decimal(0)) for x in changes)
@@ -63,8 +65,16 @@ def _indicators(bars, kind):
             slow += (c-slow)*Decimal(2)/27
             macd = fast-slow
             sig += (macd-sig)*Decimal(2)/10
-        return times[-1]+span, {"close":str(close[-1]), "rsi":str(rsi),
-                                "macd_histogram":str(macd-sig)}
+        histogram = macd-sig
+        # Fixed decimal scale respects the numeric contract even when the
+        # 40-digit EMA residue is tiny. Compute first, then round once with
+        # sufficient headroom for prices up to 1e12; ties are half-even.
+        ctx.prec = 64
+        def fixed(value):
+            rounded=value.quantize(_INDICATOR_QUANTUM)
+            return format(rounded if rounded else Decimal(0),"f")
+        return times[-1]+span, {"close":str(close[-1]), "rsi":fixed(rsi),
+                                "macd_histogram":fixed(histogram)}
 
 
 class PublicReader:
@@ -95,9 +105,11 @@ class PublicReader:
                         raise ValueError("Unsupported encoding")
                     raw = bytearray()
                     for chunk in reply.iter_bytes(chunk_size=8192):
-                        if time.monotonic() > deadline or len(raw)+len(chunk) > _MAX_BODY:
+                        if time.monotonic() >= deadline or len(raw)+len(chunk) > _MAX_BODY:
                             raise ValueError("Public response limit")
                         raw.extend(chunk)
+                    if time.monotonic() >= deadline:
+                        raise ValueError("Public response deadline")
                     data = json.loads(raw)
         except (httpx.HTTPError, OSError, ValueError, RecursionError):
             data = None  # No raw bodies, URLs, headers or exception strings.

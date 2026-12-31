@@ -258,7 +258,7 @@ def private_fixture():
             "valuation":{"funding_value":"20","trading_value":"100","all_accounts_total":"150","timestamp_ms":ms},
             "spot":{"assets":[{"ccy":"BTC","eq":"0.01","eqUsd":"100","spotBal":"0.01","uid":"FAKE_PRIVATE_MARKER"}]},
             "funding":{"assets":[{"ccy":"USDT","bal":"20","availBal":"20","frozenBal":"0"}]},
-            "derivatives":{"positions":[{"ccy":"USDT","instId":"BTC-USDT-SWAP","instType":"SWAP","posSide":"long",
+            "derivatives":{"complete":True,"excluded_position_types":{},"positions":[{"ccy":"USDT","instId":"BTC-USDT-SWAP","instType":"SWAP","posSide":"long",
                                         "pos":"1","notionalUsd":"100","upl":"-2","markPx":"100",
                                         "note":"FAKE_PRIVATE_MARKER"},
                                        {"ccy":"BTC","instId":"BTC-USD-SWAP","instType":"SWAP","posSide":"short",
@@ -374,3 +374,286 @@ def test_same_slot_concurrent_capture_only_one_commit(tmp_path):
     with ThreadPoolExecutor(max_workers=2) as pool:
         results=list(pool.map(run,[h,other]))
     assert sorted(results)==[False,True] and h.report()["capture_count"]==1
+
+
+@pytest.mark.parametrize("bad",["","NaN",None,"1e99"])
+def test_same_currency_missing_pnl_never_partial_sum(bad):
+    from advisor.account import pnl
+    data=private_fixture()
+    rows=data["derivatives"]["positions"]
+    rows.append({**rows[0],"instId":"ETH-USDT-SWAP","upl":bad})
+    data["derivatives"]=pnl(rows)
+    data["complete"]=data["derivatives"]["complete"]
+    result=_project(data,timestamp(START),timestamp(START),simulated=False)
+    assert not result["complete"] and not result["pnl_scope_complete"]
+    assert result["unrealized_pnl_by_currency"]=={"BTC":"0.1"}
+    assert result["pnl_incomplete_currencies"]==["USDT"]
+    assert "position_fields" in result["missing_sections"]
+
+
+@pytest.mark.parametrize("field,bad",[("instId","invalid"),("posSide","unknown"),("pos",""),("markPx","NaN"),("notionalUsd",None)])
+def test_same_currency_invalid_position_poisoned(field,bad):
+    data=private_fixture()
+    rows=data["derivatives"]["positions"]
+    rows.append({**rows[0],"instId":"ETH-USDT-SWAP",field:bad})
+    result=_project(data,timestamp(START),timestamp(START),simulated=False)
+    assert result["unrealized_pnl_by_currency"]=={"BTC":"0.1"}
+    assert result["pnl_incomplete_currencies"]==["USDT"]
+    assert not result["complete"]
+
+
+@pytest.mark.parametrize("kind",["OPTION","MARGIN"])
+def test_upstream_excluded_positions_invalidate_all_pnl(kind):
+    from advisor.account import pnl
+    data=private_fixture()
+    rows=data["derivatives"]["positions"]
+    rows.append({"instType":kind,"pos":"1","ccy":"USDT","upl":"3"})
+    data["derivatives"]=pnl(rows)
+    data["complete"]=False
+    result=_project(data,timestamp(START),timestamp(START),simulated=False)
+    assert not result["complete"] and not result["pnl_scope_complete"]
+    assert result["unrealized_pnl_by_currency"]=={}
+    assert {"excluded_position_types","derivatives_incomplete"}<=set(result["missing_sections"])
+    assert len(result["positions"])==2
+
+
+@pytest.mark.parametrize("kind",["unknown_currency","unexplained_incomplete","missing_exclusions","derivatives_error","malformed_complete"])
+def test_unknown_scope_never_publishes_partial_pnl(kind):
+    data=private_fixture()
+    d=data["derivatives"]
+    if kind=="unknown_currency":
+        d["positions"].append({**d["positions"][0],"ccy":None})
+    elif kind=="unexplained_incomplete":
+        d["complete"]=False
+    elif kind=="missing_exclusions":
+        del d["excluded_position_types"]
+    elif kind=="malformed_complete":
+        d["complete"]=1
+        d["positions"][0]["upl"]=""
+    else:
+        data["errors"]["derivatives"]="PRIVATE_MARKER"
+    result=_project(data,timestamp(START),timestamp(START),simulated=False)
+    assert not result["complete"] and not result["pnl_scope_complete"]
+    assert result["unrealized_pnl_by_currency"]=={} and result["missing_sections"]
+    assert "PRIVATE_MARKER" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("section",["valuation","spot","funding","derivatives","errors"])
+def test_explicit_null_section_returns_diagnostic(section):
+    data=private_fixture()
+    data[section]=None
+    result=_project(data,timestamp(START),timestamp(START),simulated=False)
+    assert not result["complete"]
+    assert (section if section!="errors" else "snapshot_errors") in result["missing_sections"]
+    if section in ("derivatives","errors"):
+        assert not result["pnl_scope_complete"] and result["unrealized_pnl_by_currency"]=={}
+
+
+def test_valid_same_currency_aggregation_and_overflow():
+    data=private_fixture()
+    rows=data["derivatives"]["positions"]
+    rows.append({**rows[0],"instId":"ETH-USDT-SWAP","upl":"3"})
+    result=_project(data,timestamp(START),timestamp(START),simulated=False)
+    assert result["complete"] and result["pnl_scope_complete"]
+    assert result["unrealized_pnl_by_currency"]=={"USDT":"1","BTC":"0.1"}
+    rows[0]["upl"]=rows[-1]["upl"]="9e30"
+    result=_project(data,timestamp(START),timestamp(START),simulated=False)
+    assert result["unrealized_pnl_by_currency"]=={"BTC":"0.1"}
+    assert not result["pnl_scope_complete"] and "pnl_overflow" in result["missing_sections"]
+
+
+@pytest.mark.parametrize("base,delta,expected",[("1e-12","1e-26",1),("2e-12","-1e-26",-1),
+                                                 ("1e-12","1e-35",0),("999999999999","1",1)])
+def test_macd_extreme_valid_prices_are_complete(base,delta,expected):
+    from decimal import Decimal,localcontext
+    from crypto_advisor.contracts import Origin,Status,envelope,numeric
+    from crypto_advisor.forward_market import _indicators
+    from crypto_advisor.shadow import price
+    with localcontext() as ctx:
+        ctx.prec=80
+        prices=[Decimal(base)]*63+[Decimal(base)+Decimal(delta)]
+        bars={START-(64-i)*H:(price(v),price(v)) for i,v in enumerate(prices)}
+    observed,values=_indicators(bars,Kind.CANDLE_1H)
+    assert observed==START
+    macd=Decimal(values["macd_histogram"])
+    assert (macd>0)-(macd<0)==expected
+    assert numeric(values["macd_histogram"]) is not None
+    assert numeric(values["rsi"]) is not None
+    e=envelope(Kind.CANDLE_1H,"BTC-USDT",Market.SPOT,Origin.FIXTURE,START,observed,values,
+               {"heuristic_not_probability"})
+    assert e.status==Status.OK
+
+
+@pytest.mark.parametrize("encoding",["utf-8","cp1252"])
+def test_forward_cli_encodings_and_no_private_import(encoding):
+    import io
+    from contextlib import redirect_stdout
+    from crypto_advisor.cli import main
+    buf=io.BytesIO()
+    stream=io.TextIOWrapper(buf,encoding=encoding,errors="strict")
+    with redirect_stdout(stream):
+        assert main(["--forward-demo"])==0
+    stream.flush()
+    result=json.loads(buf.getvalue().decode(encoding))
+    assert result["status"]=="complete_hypothetical" and result["origin"]=="fixture"
+    assert result["external_model_calls"]==result["real_orders"]==0
+
+
+@pytest.mark.parametrize("other",["--demo","--market","--shadow-demo","--research-demo"])
+def test_forward_cli_mutually_exclusive(other):
+    from crypto_advisor.cli import main
+    with pytest.raises(SystemExit) as err:
+        main(["--forward-demo",other])
+    assert err.value.code==2
+
+
+@pytest.mark.parametrize("error",[ValueError("PRIVATE_TEST_PATH"),OSError("PRIVATE_TEST_PATH")])
+def test_forward_cli_redacts_failure(monkeypatch,capsys,error):
+    from crypto_advisor.cli import main
+    def fail():
+        raise error
+    monkeypatch.setattr("crypto_advisor.forward_demo.forward_demo",fail)
+    assert main(["--forward-demo"])==2
+    output=capsys.readouterr()
+    assert "PRIVATE_TEST_PATH" not in output.out+output.err
+    assert "Traceback" not in output.out+output.err
+
+
+def test_forward_cli_broken_pipe(monkeypatch,capsys):
+    from crypto_advisor.cli import main
+    import sys
+    class Closed:
+        encoding="utf-8"
+        def write(self, _):
+            raise BrokenPipeError()
+        def flush(self):
+            pass
+    with monkeypatch.context() as patch:
+        patch.setattr(sys,"stdout",Closed())
+        assert main(["--forward-demo"])==2
+    assert "Traceback" not in capsys.readouterr().err
+
+
+def test_forward_cli_fresh_process_no_private_import():
+    import subprocess,sys
+    code="""from crypto_advisor.cli import main
+import sys
+assert main(['--forward-demo']) == 0
+assert not any(x in sys.modules for x in ['advisor.client','advisor.market','crypto_advisor.forward_account'])
+"""
+    proc=subprocess.run([sys.executable,"-c",code],capture_output=True,check=True)
+    assert json.loads(proc.stdout)["origin"]=="fixture"
+
+
+@pytest.mark.parametrize("error",[OSError("synthetic"),KeyboardInterrupt()])
+def test_create_failure_closes_handle_and_removes_file(tmp_path,monkeypatch,error):
+    # Fail after the successful CREATE TABLE while the sqlite handle is open.
+    # Verify it is actually closed, not just unlocked (Windows unlink requires it).
+    import sqlite3
+    observed=[]
+    def fail(db,*args):
+        observed.append(db)
+        raise error
+    monkeypatch.setattr(ForwardJournal,"_insert",staticmethod(fail))
+    path=tmp_path/"interrupted.sqlite3"
+    with pytest.raises(type(error)):
+        ForwardJournal(path,plan(),create=True,fixture_clock=lambda:START,
+                       fixture_transport=httpx.MockTransport(lambda r:pytest.fail("network")))
+    assert len(observed)==1 and not path.exists()
+    with pytest.raises(sqlite3.ProgrammingError):
+        observed[0].execute("SELECT 1")
+
+
+def test_create_one_microsecond_late_no_file(tmp_path):
+    path=tmp_path/"late.sqlite3"
+    with pytest.raises(ValueError,match="Plan must be frozen"):
+        ForwardJournal(path,plan(),create=True,fixture_clock=lambda:START+timedelta(microseconds=1),
+                       fixture_transport=httpx.MockTransport(lambda r:pytest.fail("network")))
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("fault",["oversize","deadline"])
+def test_chunked_stream_aborts_before_remaining_chunks(tmp_path,monkeypatch,fault):
+    import types
+    import crypto_advisor.forward_market as fm
+    count=[]
+    ticks=[0.]
+    class Stream(httpx.SyncByteStream):
+        def __iter__(self):
+            for i in range(50):
+                count.append(i)
+                if fault=="deadline" and i==1:
+                    ticks[0]=12.
+                yield b"x"*8192
+        def close(self):
+            count.append("closed")
+    monkeypatch.setattr(fm,"time",types.SimpleNamespace(monotonic=lambda:ticks[0]))
+    def hook(clock,req):
+        if req.url.path=="/api/v5/market/ticker":
+            response=httpx.Response(200,stream=Stream())
+            assert "Content-Length" not in response.headers
+            return response
+        return fixture_reader(clock,req)
+    h,_,_,_=journal(tmp_path,hook=hook)
+    assert h.run_hour()["stances"]==dict.fromkeys(("rules","single","team"),"abstain")
+    assert count[-1]=="closed"
+    assert len(count)==(33 if fault=="oversize" else 3)
+
+
+def _rechain(h,mutate):
+    from contextlib import closing
+    from crypto_advisor.contracts import canonical
+    with closing(sqlite3.connect(h.path)) as db,db:
+        rows=db.execute("SELECT kind,slot,at,payload FROM events ORDER BY seq").fetchall()
+        events=[(k,s,a,json.loads(d)) for k,s,a,d in rows]
+        events=mutate(events)
+        db.execute("DELETE FROM events")
+        prev="0"*64
+        for seq,(kind,slot,at,value) in enumerate(events,1):
+            row=(seq,kind,slot,at,canonical(value))
+            digest=_hash(*row,prev)
+            db.execute("INSERT INTO events VALUES (?,?,?,?,?,?)",(*row,digest))
+            prev=digest
+
+
+def test_rehashed_bool_plan_rejected(tmp_path):
+    h,_,_,_=journal(tmp_path,plan("SWAP"))
+    def mutate(events):
+        events[0][3]["plan"]["funding_hours"]=True
+        return events
+    _rechain(h,mutate)
+    with pytest.raises(ValueError,match="Plan mismatch"):
+        h.report()
+
+
+@pytest.mark.parametrize("tamper",["early_receipt","outcome_first","outcome_first_backdated"])
+def test_rehashed_causality_tamper_rejected(tmp_path,tamper):
+    h,clock,_,_=journal(tmp_path)
+    h.run_hour()
+    clock[0]=START+2*H
+    h.collect_outcome(START+H)
+    def mutate(events):
+        pl,cap,bar=events
+        if tamper=="early_receipt":
+            bar[3]["started_utc"]=timestamp(utc(bar[1])+H-timedelta(microseconds=1))
+            return events
+        if tamper=="outcome_first_backdated":
+            # Making the re-ordered sequence monotone requires falsifying the
+            # outcome's receipt before its close, also independently invalid.
+            before=timestamp(START)
+            bar=(bar[0],bar[1],before,{**bar[3],"started_utc":before,"received_utc":before})
+        return [pl,bar,cap]
+    _rechain(h,mutate)
+    with pytest.raises(ValueError):
+        h.report()
+
+
+def test_old_forward_prerelease_version_rejected(tmp_path):
+    h,_,_,_=journal(tmp_path)
+    def mutate(events):
+        k,_,at,d=events[0]
+        d["version"]="2.4.0"
+        return [(k,"2.4.0",at,d)]
+    _rechain(h,mutate)
+    with pytest.raises(ValueError,match="Plan mismatch"):
+        h.report()

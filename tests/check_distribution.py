@@ -116,6 +116,7 @@ assert "advisor.client" not in sys.modules and "httpx" not in sys.modules and "a
 with redirect_stdout(io.StringIO()):
     assert main(["--forward-demo"]) == 0
 assert "advisor.client" not in sys.modules and "advisor.market" not in sys.modules
+assert "crypto_advisor.forward_account" not in sys.modules
 import crypto_advisor, advisor, datasource
 for package in (crypto_advisor, advisor, datasource):
     assert Path(package.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())

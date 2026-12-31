@@ -97,3 +97,12 @@ Accepted non-blocking observations for later maintenance:
   arms before comparative claims; current forward comparator is disabled.
 - [ ] Benchmark max-window repeated verification and cross-process throughput before
   scheduling; no automation, private deployment or emails in this slice.
+
+## PR #7 first review remediation (2.4.1)
+
+- [x] Currency-scope P&L completeness: no partial sum on invalid rows, unknown
+  scope or excluded positions; explicit diagnostics and safe null sections.
+- [x] Fixed 30-place half-even RSI/MACD projection; tiny residues remain
+  valid, prerelease journal version isolated. Document rolling outcome window.
+- [x] Add private projection, CLI/encoding/isolation, interrupted creation,
+  streamed bounds/deadline, rehashed type/chronology regressions.

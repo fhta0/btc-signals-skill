@@ -16,7 +16,7 @@ from .agents import _coverage, _claims_for_gate
 from .forward_market import PublicReader, _WINDOW
 from .shadow import ShadowPlan, HOUR, ARMS, price, simulate, hour
 
-VERSION = "2.4.0"
+VERSION = "2.4.1"
 _SCHEMA = ("CREATE TABLE events(seq INTEGER PRIMARY KEY, kind TEXT NOT NULL, slot TEXT NOT NULL, "
            "at TEXT NOT NULL, payload TEXT NOT NULL, digest TEXT NOT NULL, UNIQUE(kind,slot))")
 _ZERO = "0"*64
