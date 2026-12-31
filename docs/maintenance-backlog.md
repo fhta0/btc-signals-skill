@@ -74,3 +74,26 @@ These are accepted non-blocking observations, not changed in the approved merge.
 - [ ] For future larger or distributed journals, benchmark cross-process replay,
   consider independent authenticated checkpoints and an explicit migration plan.
   The current bounded prerelease format intentionally does not auto-migrate 2.3.1.
+
+## PR #6 second review (merged at 5af7817, reviewed f896891)
+
+Accepted non-blocking observations for later maintenance:
+
+- [ ] In V2.3 ShadowHistory create=True, close the SQLite connection on
+  non-standard BaseException (e.g. KeyboardInterrupt) before unlinking
+  the exclusively created file; add Windows cleanup regression.
+- [ ] Add independent V2.3 regressions for same-direction zero-delta
+  effective-open expiry refresh and explicit 2.3.1 old journal rejection.
+
+## V2.4 forward slice follow-up gates
+
+- [ ] Live separately authorized exchange conformance, private client transport
+  hardening (legacy account client uses per-request timeout rather than a bounded
+  raw-body/whole-capture deadline), account timestamp/flow reconciliation,
+  independent prospective timestamp/tail checkpoints and backup/restore.
+- [ ] Actual SWAP settlement rate plus independently sourced settlement mark before
+  net performance; never use forecast funding for outcome.
+- [ ] Confirm private retention and paid model budgets, pair genuine real model
+  arms before comparative claims; current forward comparator is disabled.
+- [ ] Benchmark max-window repeated verification and cross-process throughput before
+  scheduling; no automation, private deployment or emails in this slice.

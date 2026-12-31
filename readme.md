@@ -264,3 +264,10 @@ pytest -q -m integration
 ## 免责声明
 
 本项目仅用于学习研究，不构成投资建议。
+
+### V2.4 forward research (offline demo)
+`python -m crypto_advisor --forward-demo` runs a synthetic prospective
+collection protocol, without live requests or credentials. For separately
+authorized local public GET collection and private read-only account capture,
+see [V2.4 technical design](docs/v2.4-forward-research.md). No model invocation
+or order execution is enabled; forward results are hypothetical.
