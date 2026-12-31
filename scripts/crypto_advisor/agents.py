@@ -3,7 +3,7 @@ No account, arbitrary tools, external SDK, credential lookup, persistence or ord
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, localcontext
 from queue import Queue, Empty
 from threading import Lock, Thread
@@ -37,6 +37,7 @@ class StageRequest:
     timeout_seconds: float
     max_input_tokens: int
     max_output_tokens: int
+    reservation_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +45,10 @@ class StageReply:
     content: str
     input_tokens: int
     output_tokens: int
+
+
+class CircuitOpenError(ValueError):
+    """Provider circuit has rejected this call."""
 
 
 class AgentAdapter(Protocol):
@@ -175,6 +180,8 @@ def _bounded_call(adapter, request):
             q.put(("ok", adapter.invoke(request)))
         except TimeoutError:
             q.put(("timeout", None))
+        except CircuitOpenError:
+            q.put(("circuit", None))
         except BaseException:
             q.put(("error", None))
 
@@ -186,6 +193,8 @@ def _bounded_call(adapter, request):
         raise TimeoutError("Stage timeout") from None
     if status == "timeout":
         raise TimeoutError("Stage timeout") from None
+    if status == "circuit":
+        raise CircuitOpenError("Provider circuit open") from None
     if status != "ok":
         raise ValueError("Adapter failed") from None
     return reply
@@ -220,7 +229,13 @@ def run_agents(ledger: EvidenceLedger, *, mode="team", adapter: AgentAdapter | N
         raise ValueError("Expected sealed EvidenceLedger")
     adapter = FixtureAdapter() if adapter is None else adapter
     policy = RunPolicy() if policy is None else policy
-    if type(policy) is not RunPolicy or (budget is not None and type(budget) is not Budget):
+    persistent = False
+    if budget is not None and type(budget) is not Budget:
+        from .provider_budget import PersistentBudget
+        if type(budget) is not PersistentBudget:
+            raise ValueError("Invalid budget")
+        persistent = True
+    if type(policy) is not RunPolicy:
         raise ValueError("Invalid policy")
     version = getattr(adapter, "model_version", None)
     external = getattr(adapter, "external", None)
@@ -252,6 +267,13 @@ def run_agents(ledger: EvidenceLedger, *, mode="team", adapter: AgentAdapter | N
     if not external and policy.allow_external:
         report["reason"] = "adapter_not_authorized"
         return report
+    real_provider = False
+    if external:
+        from .provider import OpenAIResponsesAdapter
+        real_provider = isinstance(adapter, OpenAIResponsesAdapter)
+        if real_provider and (not persistent or not adapter.authorized(policy, budget)):
+            report["reason"] = "adapter_not_authorized"
+            return report
     stages = (Stage.SINGLE,) if mode == "single" else PIPELINE
     outputs = {}
     start = time.monotonic()
@@ -278,18 +300,39 @@ def run_agents(ledger: EvidenceLedger, *, mode="team", adapter: AgentAdapter | N
         if remaining <= 0:
             report["reason"] = "timeout"
             break
-        reservation = Decimal(0)
-        if external:
-            reservation = policy.cost(policy.max_input_tokens, policy.max_output_tokens)
-            with localcontext() as ctx:
-                ctx.prec = 60
-                if charged + reservation > policy.budget_usd or not budget._reserve(reservation):
-                    report["reason"] = "budget_limit"
-                    break
-                charged += reservation
-            report["external_model_calls"] += 1
+        reservation, ticket = Decimal(0), None
         request = StageRequest(stage, payload, schema, PROMPT_VERSION, min(policy.stage_seconds, remaining),
                                policy.max_input_tokens, policy.max_output_tokens)
+        if external:
+            if real_provider and not adapter.available():
+                report["reason"] = "circuit_open"
+                break
+            reservation = policy.cost(policy.max_input_tokens, policy.max_output_tokens)
+            try:
+                with localcontext() as ctx:
+                    ctx.prec = 60
+                    if charged + reservation > policy.budget_usd:
+                        report["reason"] = "budget_limit"
+                        break
+                    if persistent:
+                        from .provider_budget import request_fingerprint
+                        ticket = budget._reserve(reservation, request_fingerprint(request, version))
+                    else:
+                        ticket = budget._reserve(reservation)
+                    if not ticket:
+                        report["reason"] = "budget_limit"
+                        break
+                    charged += reservation
+            except ValueError:
+                report["reason"] = "budget_unavailable"
+                break
+            remaining = policy.run_seconds - (time.monotonic() - start)
+            if remaining <= 0:
+                report["reason"] = "timeout"
+                break  # durable reservation retained; no new call
+            request = replace(request, timeout_seconds=min(policy.stage_seconds, remaining),
+                              reservation_id=ticket if persistent else None)
+            report["external_model_calls"] += 1
         before = time.monotonic()
         try:
             reply = _bounded_call(adapter, request)
@@ -304,7 +347,10 @@ def run_agents(ledger: EvidenceLedger, *, mode="team", adapter: AgentAdapter | N
             # Valid metering can settle even when schema is later rejected.
             if external:
                 actual = policy.cost(reply.input_tokens, reply.output_tokens)
-                budget._settle(reservation, actual)
+                if persistent:
+                    budget._settle(ticket, reservation, actual)
+                else:
+                    budget._settle(reservation, actual)
                 with localcontext() as ctx:
                     ctx.prec = 60
                     charged -= reservation - actual
@@ -323,6 +369,9 @@ def run_agents(ledger: EvidenceLedger, *, mode="team", adapter: AgentAdapter | N
             outputs[stage] = obj
             report["stages"].append({"stage": stage.value, "status": "validated", "output": obj,
                                      "elapsed_ms": int((time.monotonic() - before) * 1000)})
+        except CircuitOpenError:
+            report["reason"] = "circuit_open"
+            break
         except TimeoutError:
             report["reason"] = "timeout"
             break

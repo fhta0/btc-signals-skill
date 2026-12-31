@@ -10,7 +10,15 @@ def main(argv=None):
     add_public_arguments(parser, mode)
     mode.add_argument("--research-demo", action="store_true", help="Offline V2.2a synthetic evidence and mock model")
     mode.add_argument("--agent-demo", choices=("single", "team"), help="Offline V2.2b synthetic agent runner")
+    mode.add_argument("--evaluation-demo", action="store_true", help="Offline paired synthetic agent evaluation")
     args = parser.parse_args(argv)
+    if args.evaluation_demo:
+        from .evaluation import evaluate_fixture
+        try:
+            write_json(evaluate_fixture())
+            return 0
+        except (ValueError, OSError):
+            return report_error()
     if args.agent_demo:
         from .agents import run_agents
         from .research_demo import demo_ledger

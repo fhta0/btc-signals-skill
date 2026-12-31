@@ -32,6 +32,7 @@ jobs:
       - run: python -m crypto_advisor --research-demo
       - run: python -m crypto_advisor --agent-demo single
       - run: crypto-advisor --agent-demo team
+      - run: crypto-advisor --evaluation-demo
       - run: python -m pytest -m "not integration" -q
       - run: python scripts/advisor_review.py --demo
       - name: Windows native default encoding regression
@@ -43,4 +44,4 @@ jobs:
         if: runner.os == 'Windows'
         env:
           PYTHONUTF8: '0'
-        run: python -m pytest tests/test_package_compat.py tests/test_v22a.py tests/test_v22b.py -q
+        run: python -m pytest tests/test_package_compat.py tests/test_v22a.py tests/test_v22b.py tests/test_v22c.py -q

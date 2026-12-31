@@ -19,7 +19,18 @@ crypto-advisor --agent-demo single
 crypto-advisor --agent-demo team
 ```
 
-同一合成账本上运行单 Agent 基线或 Research → 独立 Blind Challenge → Critique → Decision 四阶段。Python 校验严格 JSON Schema、逐字段证据引用、完整数据、时间与预算；最终账户风险未知时禁止增加风险。输出为研究、非真实交易建议。默认 mock、零外部调用、零成本；未集成或启用真实模型、账户摘要、持久化、调度和邮件。详见 [V2.2b 运行器](docs/v2.2b-agent-runner.md)。
+同一合成账本上运行单 Agent 基线或 Research → 独立 Blind Challenge → Critique → Decision 四阶段。Python 校验严格 JSON Schema、逐字段证据引用、完整数据、时间与预算；最终账户风险未知时禁止增加风险。输出为研究、非真实交易建议。默认 mock、零外部调用、零成本；V2.2c 提供默认关闭的真实模型适配接口与私有费用账本，账户摘要、调度和邮件未启用。详见 [V2.2b 运行器](docs/v2.2b-agent-runner.md)。
+
+## Advisor V2.2c（真实模型适配 / 持久费用预算 / 对照评估）
+
+```bash
+crypto-advisor --evaluation-demo
+```
+
+默认零外部调用，配对评估使用合成证据，不能推断实际投资收益。可选 OpenAI
+Responses API 适配器仅在可信本地 Python 中显式配置，并绑定私有 SQLite 日/月
+费用预算，预留后才允许网络；无 CLI 实网开关，无账户摘要或交易能力。
+[技术文档及限制](docs/v2.2c-provider-evaluation.md)。
 
 ## Advisor V2.0（研究模块）
 
