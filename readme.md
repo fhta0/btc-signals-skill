@@ -15,6 +15,10 @@ python scripts/advisor_review.py --market --symbol BTC-USDT --market-type SPOT
 
 真实只读账户配置、输出安全要求、风险指标与局限见 [Advisor V2.0 文档](docs/advisor-v2.md)。
 
+## Advisor V2.1（私有历史与通知草稿）
+
+新增 SQLite 私有账户历史、经核实资金流调整净值、回撤计算及每日邮件摘要/风险状态变化预警草稿。暂未部署调度或邮件发送。详见 [V2.1 历史及云端部署规划](docs/advisor-v2.1-history.md)。
+
 ## OpenClaw Skill
 
 本仓库包含符合 [AgentSkills](https://agentskills.io/) / [OpenClaw](https://docs.openclaw.ai/skills/) 的技能定义：
@@ -76,6 +80,7 @@ py-btc-signals/
 - pytest>=8.0.0
 - matplotlib>=3.7.0
 - httpx>=0.28,<1（独立只读 Advisor）
+- tzdata>=2024.1（跨平台时区支持）
 
 ## 行情脚本
 

@@ -48,6 +48,10 @@ The report gives official USD estimates for the funding + unified trading accoun
 
 Risk review: optionally provide verified current and peak values of the same cash-flow-adjusted NAV series using --nav and --peak. If unavailable, do not estimate drawdown from a single snapshot. Current drawdown is not historical maximum drawdown. Example research gates at 10/15/20% are provisional and not personalized position sizing, automatic liquidation, or a loss guarantee. No-new-risk applies when inputs are incomplete or drawdown is unknown. Gross contract USD notional / scoped equity is not exchange leverage and excludes spot and options.
 
+## V2.1 private history
+
+See [private history and notification planning](advisor-v2.1-history.md) for local SQLite persistence and draft mail outbox.
+
 ## Future work (not activated)
 
 - Verified account net-flow history and persistent NAV calculation.

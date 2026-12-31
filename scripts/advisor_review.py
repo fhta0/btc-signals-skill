@@ -72,9 +72,11 @@ def main(argv=None):
             return 0 if result["complete"] else 2
         path = check_private_output(args.output)
         # No .env loading, no API auth values in CLI or report.
-        with Client(Config.from_env()) as client:
+        config = Config.from_env()
+        with Client(config) as client:
             snap = collect(client)
-        result = {"mode":"private_account", "account":snap, "risk":review(snap, args.nav, args.peak),
+        result = {"mode":"private_account", "account_environment":"simulated" if config.demo else "real",
+                  "account":snap, "risk":review(snap, args.nav, args.peak),
                   "note":"Research only; no order sizing, market forecast, or automatic trading."}
         private_write(path, result)
         print("Private report written to requested local file; no account values printed.")
