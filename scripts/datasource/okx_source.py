@@ -110,8 +110,9 @@ def _http_get_json(url: str, timeout: float = 30.0) -> dict:
 class OKXSource(DataSource):
     """公开 K 线；向更早历史分页使用 after（毫秒）；单次 limit 最大 300。"""
 
-    def __init__(self, market_type: str = "SPOT"):
+    def __init__(self, market_type: str = "SPOT", confirmed_only: bool = False):
         self.market_type = market_type
+        self.confirmed_only = confirmed_only
 
     def fetch(self, symbol: str, interval: str, period: str) -> pd.DataFrame:
         bar = INTERVAL_TO_BAR.get(interval)
@@ -168,6 +169,9 @@ class OKXSource(DataSource):
         for r in rows:
             t = int(r[0])
             if t < start_ms:
+                continue
+            # Advisor mode only: require exchange-confirmed closed candles.
+            if self.confirmed_only and (len(r) != 9 or r[8] != "1"):
                 continue
             if t in seen:
                 continue
