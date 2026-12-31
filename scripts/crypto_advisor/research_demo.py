@@ -7,7 +7,7 @@ from .market_tools import get_derivatives_context, get_market_snapshot
 from .model_adapter import ModelPolicy
 
 
-def demo_report() -> dict:
+def demo_ledger() -> EvidenceLedger:
     cutoff = datetime(2026, 1, 1, 12, 1, tzinfo=timezone.utc)
     inst = "BTC-USDT-SWAP"
     close = "2026-01-01T12:00:00+00:00"
@@ -26,7 +26,11 @@ def demo_report() -> dict:
                  ((Kind.FUNDING, funding), (Kind.OPEN_INTEREST, oi), (Kind.TICKER, ticker))}
     items = get_market_snapshot(legacy, inst, Market.SWAP, cutoff) + get_derivatives_context(
         responses, inst, Market.SWAP, cutoff)
-    ledger = EvidenceLedger.seal("synthetic-demo", cutoff, Origin.FIXTURE, items)
+    return EvidenceLedger.seal("synthetic-demo", cutoff, Origin.FIXTURE, items)
+
+
+def demo_report() -> dict:
+    ledger = demo_ledger()
     result = ModelPolicy().run_fixture(ledger)
     return {"mode": "synthetic_v2_2a", "decision_status": result.decision_status,
             "risk_increase_authorized": False, "external_model_calls": 0, "model_cost_usd": "0",

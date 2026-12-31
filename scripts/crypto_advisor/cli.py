@@ -9,7 +9,16 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group(required=True)
     add_public_arguments(parser, mode)
     mode.add_argument("--research-demo", action="store_true", help="Offline V2.2a synthetic evidence and mock model")
+    mode.add_argument("--agent-demo", choices=("single", "team"), help="Offline V2.2b synthetic agent runner")
     args = parser.parse_args(argv)
+    if args.agent_demo:
+        from .agents import run_agents
+        from .research_demo import demo_ledger
+        try:
+            write_json(run_agents(demo_ledger(), mode=args.agent_demo))
+            return 0
+        except (ValueError, OSError):
+            return report_error()
     if args.research_demo:
         from .research_demo import demo_report
         try:

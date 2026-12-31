@@ -8,3 +8,8 @@ PR #2 merged after [review of 4058ec9](https://github.com/fhta0/crypto-investmen
 - [x] Distribution test: execute demo in the same process before checking that authenticated client/HTTP libraries remain unloaded (V2.2a).
 - [ ] Explicit second wheel build from extracted sdist: default python -m build already builds wheel from sdist; consider a separately asserted build in future CI.
 - [ ] Verify old OpenClaw Skill registration on an authorized installation before changing the registered name.
+
+## PR #3 re-review (merged at ee30e11)
+
+- [ ] Observe OKX funding settlement transition (processing window) and CDN identity encoding during authorized read-only live integration; preserve fail-closed behavior and do not loosen thresholds without evidence. No live call in V2.2b CI.
+- [x] Explicit data_version 2.2a.2 serialization assertion (V2.2b regression). Node.js 20 Action deprecation is covered by the CI maintenance item above; pin updates remain separate.

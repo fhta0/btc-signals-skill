@@ -6,11 +6,20 @@
 
 ## 项目定位
 
-Crypto Investment Advisor 是只读加密资产研究项目；保留原 BTC Signals 技术指标、信号和回测使用方式。多智能体架构已通过设计复审，尚未实现（[RFC-001 Rev.2](docs/rfc-001-ai-investment-research-agents.md)）。新安装入口仅提供合成演示和公开市场研究，不运行交易、邮件、真实账户或定时任务。原本的交易脚本仅留作历史兼容，不纳入新安装包、Skill 或智能体工具。
+Crypto Investment Advisor 是只读加密资产研究项目；保留原 BTC Signals 技术指标、信号和回测使用方式。多智能体架构已通过设计复审，V2.2b 提供离线运行器（[RFC-001 Rev.2](docs/rfc-001-ai-investment-research-agents.md)）。新安装入口仅提供合成演示和公开市场研究，不运行交易、邮件、真实账户或定时任务。原本的交易脚本仅留作历史兼容，不纳入新安装包、Skill 或智能体工具。
 
 ## Advisor V2.2a（公开证据契约 / 离线演示）
 
-`crypto-advisor --research-demo` 展示合成行情、资金费率、持仓量（OI）、证据账本、引用校验和离线模拟模型。默认不调用真实模型、不接触账户，不产生交易指令。真实三角色编排在 V2.2b，尚未实现。详见 [V2.2a 工具契约](docs/v2.2a-tool-contracts.md)。
+`crypto-advisor --research-demo` 展示合成行情、资金费率、持仓量（OI）、证据账本、引用校验和离线模拟模型。默认不调用真实模型、不接触账户，不产生交易指令。V2.2b 新增离线三角色编排。详见 [V2.2a 工具契约](docs/v2.2a-tool-contracts.md)。
+
+## Advisor V2.2b（多智能体离线研究 / 单 Agent 对照）
+
+```bash
+crypto-advisor --agent-demo single
+crypto-advisor --agent-demo team
+```
+
+同一合成账本上运行单 Agent 基线或 Research → 独立 Blind Challenge → Critique → Decision 四阶段。Python 校验严格 JSON Schema、逐字段证据引用、完整数据、时间与预算；最终账户风险未知时禁止增加风险。输出为研究、非真实交易建议。默认 mock、零外部调用、零成本；未集成或启用真实模型、账户摘要、持久化、调度和邮件。详见 [V2.2b 运行器](docs/v2.2b-agent-runner.md)。
 
 ## Advisor V2.0（研究模块）
 
