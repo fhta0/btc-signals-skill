@@ -85,18 +85,38 @@ class PersistentBudget:
             raise ValueError("Private directory must already exist")
         self._clock = clock
         if create:
+            created = None
+            success = False
             try:
+                first_day = self._day()  # validate the clock before creating anything
                 fd = os.open(self._path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                os.close(fd)
+                try:
+                    created = os.fstat(fd)
+                finally:
+                    os.close(fd)
                 with self._transaction(validate=False) as db:
                     db.execute("CREATE TABLE configuration (version TEXT, daily TEXT, monthly TEXT, highwater TEXT)")
                     db.execute("CREATE TABLE reservations (id TEXT PRIMARY KEY, day TEXT NOT NULL, "
                                "amount TEXT NOT NULL, charged TEXT NOT NULL, state TEXT NOT NULL, binding TEXT)")
                     db.execute("CREATE INDEX reservation_day ON reservations(day)")
+                    day = self._day()
+                    if day < first_day:
+                        raise ValueError("Budget clock rollback")
                     db.execute("INSERT INTO configuration VALUES (?, ?, ?, ?)",
-                               (_VERSION, str(self._daily), str(self._monthly), self._day()))
+                               (_VERSION, str(self._daily), str(self._monthly), day))
+                success = True
             except (OSError, sqlite3.Error, ValueError):
                 raise ValueError("Private budget initialization failed") from None
+            finally:
+                # Never delete an existing file or a replacement. The private
+                # directory is owner controlled; verify the created file identity.
+                if created is not None and not success:
+                    try:
+                        current = self._path.lstat()
+                        if os.path.samestat(created, current):
+                            self._path.unlink(missing_ok=True)
+                    except OSError:
+                        pass  # fail closed, manual cleanup if filesystem refuses
         else:
             with self._transaction():
                 pass

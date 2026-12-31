@@ -19,3 +19,19 @@ PR #2 merged after [review of 4058ec9](https://github.com/fhta0/crypto-investmen
 - [x] Deterministic clock probes for expiry after serialization/before reservation
   and after response validation (V2.2c regressions). No code defect found in
   independent re-review; tracked and closed without changing live risk policy.
+
+
+## PR #5 first review (V2.2c, f55dd70; pending re-review)
+
+- [x] Shared absolute deadline and cooperative cancellation; test late replies
+  and preflight/claim timeout without remote admission, and post-reservation expiry.
+- [x] Conservative provider schema projection, unchanged local validation;
+  support dotted pinned snapshot IDs/read-only model identity.
+- [x] Separate local abort from remote failure; failed half-open cooldown renewal.
+- [x] Initialization cleanup only for the newly-created matching database;
+  cross-day/month settlement, path and spawned process regression tests.
+- [x] Aggregate real case detail, exact cost, tokens, latency and evidence coverage;
+  closed stdout, encoding and sanitized CLI errors.
+- [ ] Before any authorized live experiment, confirm snapshot schema, count
+  endpoint charges, pricing/retention and actual vendor billing. No live test
+  or paid call in this PR. Cancellation cannot guarantee server termination.

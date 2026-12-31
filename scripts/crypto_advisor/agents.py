@@ -38,6 +38,7 @@ class StageRequest:
     max_input_tokens: int
     max_output_tokens: int
     reservation_id: str | None = None
+    deadline_monotonic: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,10 +175,17 @@ def _bounded_call(adapter, request):
     worker cannot forcibly terminate arbitrary Python; timeout retains reservation.
     """
     q = Queue(maxsize=1)
+    control = None
+    if getattr(adapter, "external", False):
+        from .provider import OpenAIResponsesAdapter, _CallDeadline
+        if isinstance(adapter, OpenAIResponsesAdapter):
+            # Start the clock before worker scheduling, not inside the HTTP call.
+            control = _CallDeadline(request.timeout_seconds, absolute=request.deadline_monotonic)
 
     def invoke():
         try:
-            q.put(("ok", adapter.invoke(request)))
+            q.put(("ok", adapter._invoke_with_deadline(request, control) if control is not None
+                   else adapter.invoke(request)))
         except TimeoutError:
             q.put(("timeout", None))
         except CircuitOpenError:
@@ -188,8 +196,13 @@ def _bounded_call(adapter, request):
     worker = Thread(target=invoke, daemon=True)
     worker.start()
     try:
-        status, reply = q.get(timeout=request.timeout_seconds)
-    except Empty:
+        status, reply = q.get(timeout=control.remaining(transport=False) if control is not None
+                              else request.timeout_seconds)
+        if control is not None:
+            control.remaining(transport=False)
+    except (Empty, TimeoutError):
+        if control is not None:
+            control.cancel()
         raise TimeoutError("Stage timeout") from None
     if status == "timeout":
         raise TimeoutError("Stage timeout") from None
@@ -334,6 +347,9 @@ def run_agents(ledger: EvidenceLedger, *, mode="team", adapter: AgentAdapter | N
                               reservation_id=ticket if persistent else None)
             report["external_model_calls"] += 1
         before = time.monotonic()
+        if real_provider:
+            request = replace(request, deadline_monotonic=min(start + policy.run_seconds,
+                                                               before + request.timeout_seconds))
         try:
             reply = _bounded_call(adapter, request)
             if time.monotonic() - before > request.timeout_seconds or time.monotonic() - start > policy.run_seconds:

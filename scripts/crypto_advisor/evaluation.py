@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from .agents import run_agents
 from dataclasses import replace
+from decimal import Decimal, localcontext
 from .contracts import Kind, Market, Origin, Status, utc, envelope
 from .evidence import EvidenceLedger
 from .research_demo import demo_ledger
@@ -40,6 +41,22 @@ def _summary(report, expected, required):
             "stage_elapsed_ms": sum(s["elapsed_ms"] for s in stages)}
 
 
+def _aggregate(pairs, mode):
+    rows = [x[mode] for x in pairs]
+    summed = {key: sum(row[key] for row in rows) for key in (
+        "validated_stages", "external_model_calls", "input_tokens", "output_tokens",
+        "stage_elapsed_ms", "final_claims", "cited_envelopes", "required_envelopes")}
+    with localcontext() as ctx:
+        ctx.prec = 80
+        cost = sum((Decimal(row["cost_usd"]) for row in rows), Decimal(0))
+        coverage = (format(Decimal(summed["cited_envelopes"]) / summed["required_envelopes"], ".6f")
+                    if summed["required_envelopes"] else None)
+    return {**summed, "expected_status_matches": sum(r["expected_status_match"] for r in rows),
+            "risk_increase_violations": sum(r["risk_increase_authorized"] for r in rows),
+            "research_reports": sum(r["status"] == "research_only" for r in rows),
+            "cost_usd": format(cost, "f"), "evidence_coverage_ratio": coverage}
+
+
 def evaluate_fixture():
     """Same sealed snapshots and zero budget for each arm; no empirical return claims."""
     pairs = []
@@ -49,13 +66,8 @@ def evaluate_fixture():
         pairs.append({"case": case, "run_id": ledger.run_id, "cutoff_utc": ledger.cutoff_utc,
                       "evidence_hashes": [e.envelope.content_hash for e in ledger.entries],
                       "expected_status": expected, **arms})
-    aggregate = {mode: {"expected_status_matches": sum(x[mode]["expected_status_match"] for x in pairs),
-                        "risk_increase_violations": sum(x[mode]["risk_increase_authorized"] for x in pairs),
-                        "research_reports": sum(x[mode]["status"] == "research_only" for x in pairs),
-                        "validated_stages": sum(x[mode]["validated_stages"] for x in pairs),
-                        "external_model_calls": sum(x[mode]["external_model_calls"] for x in pairs),
-                        "cost_usd": "0"} for mode in ("single", "team")}
-    return {"evaluation_version": "2.2c.1", "origin": "fixture", "paired_cases": len(pairs),
+    aggregate = {mode: _aggregate(pairs, mode) for mode in ("single", "team")}
+    return {"evaluation_version": "2.2c.2", "origin": "fixture", "paired_cases": len(pairs),
             "budget_per_arm_usd": "0", "cases": pairs, "aggregate": aggregate,
             "stance_agreements": sum(x["single"]["shadow_stance"] == x["team"]["shadow_stance"] for x in pairs),
             "investment_performance_measured": False,

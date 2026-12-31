@@ -368,3 +368,312 @@ def test_evaluation_cli_is_offline_and_exclusive(monkeypatch, capsys):
     with pytest.raises(SystemExit) as exc:
         main(["--evaluation-demo", "--agent-demo", "team"])
     assert exc.value.code == 2
+
+
+def _capture_request():
+    class Capture(FixtureAdapter):
+        def invoke(self, req):
+            self.req = req
+            return super().invoke(req)
+    spy = Capture()
+    run_agents(demo_ledger(), mode="single", adapter=spy)
+    return replace(spy.req, max_input_tokens=100, max_output_tokens=100, timeout_seconds=1)
+
+
+def _bound(budget, req):
+    return replace(req, reservation_id=budget._reserve(D("0.0005"), request_fingerprint(req, MODEL)))
+
+
+def test_blocked_claim_caller_timeout_never_admits_network(tmp_path, monkeypatch):
+    from threading import Event
+    b, endpoint = book(tmp_path), FakeEndpoint()
+    tick = [0]
+    breaker = CircuitBreaker(failures=1, cooldown_seconds=10, clock=lambda: tick[0])
+    breaker.enter()
+    breaker.finish(False)
+    tick[0] = 10  # half-open
+    adapter, pol = provider(b, endpoint, options=policy(stage_seconds=1), breaker=breaker)
+    entered, release, done = Event(), Event(), Event()
+    claim, abort = b.claim, breaker.abort
+
+    def slow_claim(*args):
+        entered.set()
+        if not release.wait(8):
+            raise RuntimeError("test synchronization failed")
+        return claim(*args)
+
+    def observe_abort():
+        abort()
+        done.set()
+
+    monkeypatch.setattr(b, "claim", slow_claim)
+    monkeypatch.setattr(breaker, "abort", observe_abort)
+    try:
+        report = run_agents(demo_ledger(), mode="single", adapter=adapter, policy=pol, budget=b)
+        assert entered.is_set() and report["reason"] == "timeout"
+        assert not endpoint.calls and not breaker.available()
+        assert b.used == D("0.0005")
+    finally:
+        release.set()
+    assert done.wait(5)
+    assert not endpoint.calls and breaker.available()
+    # No new remote failure or success; preserve original half-open state.
+    assert breaker._failures == 1 and breaker._until == 10
+
+
+@pytest.mark.parametrize("late_path", ["/v1/responses/input_tokens", "/v1/responses"])
+def test_late_transport_ignoring_cancellation_cannot_recover_breaker(tmp_path, monkeypatch, late_path):
+    from threading import Event
+    b, endpoint = book(tmp_path), FakeEndpoint()
+    tick = [0]
+    breaker = CircuitBreaker(failures=1, cooldown_seconds=10, clock=lambda: tick[0])
+    breaker.enter()
+    breaker.finish(False)
+    tick[0] = 10
+    started, cancelled, cancelled_twice, release, done = Event(), Event(), Event(), Event(), Event()
+    finish = breaker.finish
+
+    def observed_finish(ok):
+        finish(ok)
+        done.set()
+
+    monkeypatch.setattr(breaker, "finish", observed_finish)
+
+    async def delayed(req):
+        if req.url.path == late_path:
+            started.set()
+            # Simulate an already-admitted transport that suppresses cancellation.
+            # Release only after the caller returned; no live I/O.
+            until = time.monotonic() + 8
+            while not release.is_set() and time.monotonic() < until:
+                try:
+                    await asyncio.sleep(.01)
+                except asyncio.CancelledError:
+                    if cancelled.is_set():
+                        cancelled_twice.set()
+                    cancelled.set()
+        return endpoint(req)
+
+    adapter, pol = provider(b, delayed, options=policy(stage_seconds=1), breaker=breaker)
+    try:
+        report = run_agents(demo_ledger(), mode="single", adapter=adapter, policy=pol, budget=b)
+        assert started.is_set() and cancelled.is_set() and report["reason"] == "timeout"
+        assert cancelled_twice.wait(2)  # outer caller actively cancels the already timed-out task
+        assert b.used == D("0.0005") and not breaker.available()
+        tick[0] = 11
+    finally:
+        release.set()
+    assert done.wait(5)
+    assert breaker._until == 21 and not breaker.available()
+    assert [x[0] for x in endpoint.calls] == (["/v1/responses/input_tokens"] if late_path.endswith("input_tokens")
+                                               else ["/v1/responses/input_tokens", "/v1/responses"])
+    tick[0] = 21
+    assert breaker.available()
+
+
+def test_reservation_deadline_expiry_does_not_start_adapter(tmp_path, monkeypatch):
+    import crypto_advisor.agents as agents
+    clock = [0.]
+    monkeypatch.setattr(agents, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    b = book(tmp_path)
+    reserve = b._reserve
+
+    def advancing(*args):
+        ticket = reserve(*args)
+        clock[0] = 2.
+        return ticket
+
+    monkeypatch.setattr(b, "_reserve", advancing)
+
+    class NoCall(FixtureAdapter):
+        external = True
+        def invoke(self, req):
+            pytest.fail("adapter must not run")
+
+    result = run_agents(demo_ledger(), adapter=NoCall(), policy=policy(run_seconds=1), budget=b)
+    assert result["reason"] == "timeout" and result["external_model_calls"] == 0
+    assert b.used == D("0.0005")
+
+
+@pytest.mark.parametrize("failure", ["projection", "midnight", "claim", "preflight_timeout"])
+def test_local_failure_does_not_extend_half_open(tmp_path, monkeypatch, failure):
+    now = [datetime(2026, 1, 31, 23, 59, tzinfo=timezone.utc)]
+    b, endpoint = book(tmp_path, clock=lambda: now[0]), FakeEndpoint()
+    tick = [0]
+    breaker = CircuitBreaker(failures=1, cooldown_seconds=10, clock=lambda: tick[0])
+    breaker.enter()
+    breaker.finish(False)
+    tick[0] = 10
+    adapter, _ = provider(b, endpoint, breaker=breaker)
+    req = _capture_request()
+    if failure == "projection":
+        req = replace(req, payload_json="{}")
+    req = _bound(b, req)
+    if failure == "midnight":
+        now[0] += timedelta(minutes=2)
+    elif failure == "claim":
+        def fail(*args):
+            raise ValueError("local sqlite failure")
+        monkeypatch.setattr(b, "claim", fail)
+    elif failure == "preflight_timeout":
+        req = replace(req, deadline_monotonic=time.monotonic() - 1)
+    with pytest.raises((ValueError, TimeoutError)):
+        adapter.invoke(req)
+    assert not endpoint.calls and breaker.available()
+    assert breaker._failures == 1 and breaker._until == 10
+    with sqlite3.connect(tmp_path / "budget.sqlite3") as db:
+        assert db.execute("SELECT day,state FROM reservations").fetchone() == ("2026-01-31", "reserved")
+
+
+@pytest.mark.parametrize("start,expected_month", [(datetime(2026, 1, 31, 23, tzinfo=timezone.utc), "0"),
+                                                    (datetime(2026, 1, 15, 23, tzinfo=timezone.utc), "0.1")])
+def test_claimed_cross_day_settlement_stays_in_original_bucket(tmp_path, start, expected_month):
+    now = [start]
+    b = book(tmp_path, daily="0.3", monthly="0.4", clock=lambda: now[0])
+    t = b._reserve(D("0.3"), "a"*64)
+    b.claim(t, D("0.3"), "a"*64)
+    now[0] += timedelta(hours=2)
+    b._settle(t, D("0.3"), D("0.1"))
+    assert b.usage() == {"daily": D(0), "monthly": D(expected_month)}
+    with sqlite3.connect(tmp_path / "budget.sqlite3") as db:
+        day, state = db.execute("SELECT day,state FROM reservations").fetchone()
+        assert day == start.date().isoformat() and state == "settled"
+    assert b._reserve(D("0.3"))
+    assert b._reserve(D("0.0001")) is None
+
+
+@pytest.mark.parametrize("model", ["gpt-4.1-2025-04-14", "gpt-4.1-mini-2025-04-14", "gpt-5.2-2026-01-01"])
+def test_dotted_model_snapshot_and_readonly_identity(tmp_path, model):
+    b = book(tmp_path)
+    a = OpenAIResponsesAdapter(model=model, budget=b, policy=policy())
+    assert a.model_version == model
+    with pytest.raises(AttributeError):
+        a.model_version = "another-alias"
+
+
+@pytest.mark.parametrize("model", ["gpt-4.1", "gpt-4..1-2025-04-14", ".gpt-2025-04-14", "gpt.-2025-04-14", "gpt/4-2025-04-14"])
+def test_reject_model_alias_or_invalid_punctuation(tmp_path, model):
+    with pytest.raises(ValueError):
+        OpenAIResponsesAdapter(model=model, budget=book(tmp_path), policy=policy())
+
+
+def test_outbound_schema_subset_but_local_validation_unchanged(tmp_path):
+    from crypto_advisor.agent_schema import response_schema, validated_response
+    b, endpoint = book(tmp_path), FakeEndpoint()
+    adapter, pol = provider(b, endpoint)
+    result = run_agents(demo_ledger(), mode="team", adapter=adapter, policy=pol, budget=b)
+    assert result["decision_status"] == "research_only"
+    for _, body in endpoint.calls:
+        schema = body["text"]["format"]["schema"]
+        assert body["text"]["format"]["strict"] is True
+        assert all(k not in json.dumps(schema) for k in ("maxLength", "minItems", "maxItems"))
+        assert schema["additionalProperties"] is False
+        assert set(schema["required"]) == set(schema["properties"])
+    assert response_schema(Stage.SINGLE)["properties"]["claims"]["minItems"] == 1
+    obj = json.loads(FixtureAdapter().invoke(_capture_request()).content)
+    obj["claims"] = []
+    with pytest.raises(ValueError):
+        validated_response(canonical(obj), Stage.SINGLE, demo_ledger())
+
+
+def test_half_open_failure_restarts_full_cooldown():
+    tick = [0]
+    breaker = CircuitBreaker(failures=2, cooldown_seconds=10, clock=lambda: tick[0])
+    for _ in range(2):
+        breaker.enter()
+        breaker.finish(False)
+    tick[0] = 10
+    breaker.enter()
+    tick[0] = 13
+    breaker.finish(False)
+    assert not breaker.available()
+    tick[0] = 22
+    assert not breaker.available()
+    tick[0] = 23
+    assert breaker.available()
+
+
+def test_budget_creation_preflight_and_failure_cleanup(tmp_path):
+    path = tmp_path / "budget.sqlite3"
+    with pytest.raises(ValueError):
+        book(tmp_path, clock=lambda: datetime(2026, 1, 1))
+    assert not path.exists()
+    times = iter([datetime(2026, 1, 1, tzinfo=timezone.utc), datetime(2026, 1, 1)])
+    with pytest.raises(ValueError):
+        book(tmp_path, clock=lambda: next(times))
+    assert not path.exists()
+    assert book(tmp_path).used == 0
+
+
+@pytest.mark.parametrize("kind", ["relative", "suffix", "repo", "missing_parent", "symlink"])
+def test_budget_private_path_rejections(tmp_path, kind):
+    if kind == "symlink":
+        target = tmp_path / "real.sqlite3"
+        target.write_bytes(b"existing")
+        path = tmp_path / "link.sqlite3"
+        try:
+            path.symlink_to(target)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlink creation requires OS permission")
+    else:
+        path = {"relative": Path("relative.sqlite3"), "suffix": tmp_path / "budget.db",
+                "repo": Path(__file__).resolve().parents[1] / "do-not-create.sqlite3",
+                "missing_parent": tmp_path / "missing" / "budget.sqlite3"}[kind]
+    with pytest.raises(ValueError):
+        PersistentBudget(path, daily_limit=D(1), monthly_limit=D(2), create=True)
+    if kind == "symlink":
+        assert path.is_symlink() and target.read_bytes() == b"existing"
+    else:
+        assert not path.exists()
+
+
+def _process_reserve(path):
+    return PersistentBudget(Path(path), daily_limit=D("0.005"), monthly_limit=D("0.01"))._reserve(D("0.001"))
+
+
+def test_spawn_processes_share_budget_atomic_cap(tmp_path):
+    from multiprocessing import get_context
+    from concurrent.futures import ProcessPoolExecutor
+    b = book(tmp_path, daily="0.005", monthly="0.01")
+    with ProcessPoolExecutor(max_workers=3, mp_context=get_context("spawn")) as executor:
+        tickets = list(executor.map(_process_reserve, [str(tmp_path / "budget.sqlite3")]*12))
+    assert len({t for t in tickets if t}) == 5
+    assert b.usage() == {"daily": D("0.005"), "monthly": D("0.005")}
+
+
+def test_evaluation_aggregates_from_detail_and_nonzero_cost():
+    from crypto_advisor.evaluation import _aggregate
+    result = evaluate_fixture()
+    for arm in ("single", "team"):
+        rows = [case[arm] for case in result["cases"]]
+        for key in ("input_tokens", "output_tokens", "stage_elapsed_ms", "final_claims",
+                    "cited_envelopes", "required_envelopes"):
+            assert result["aggregate"][arm][key] == sum(row[key] for row in rows)
+        assert result["aggregate"][arm]["cost_usd"] == "0"
+    pairs = result["cases"]
+    pairs[0]["single"]["cost_usd"] = "0.000000000000000000000001"
+    pairs[1]["single"]["cost_usd"] = "0.000000000000000000000002"
+    assert D(_aggregate(pairs, "single")["cost_usd"]) == D("3E-24")
+    assert _aggregate([], "single")["evidence_coverage_ratio"] is None
+
+
+def test_evaluation_cli_closed_stdout_pipe():
+    import subprocess
+    with subprocess.Popen([sys.executable, "-m", "crypto_advisor", "--evaluation-demo"],
+                          cwd=Path(__file__).resolve().parents[1] / "scripts",
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        proc.stdout.close()
+        err = proc.stderr.read()
+        assert proc.wait(timeout=20) == 2
+    assert b"Advisor stopped:" in err and b"Traceback" not in err and b"Exception ignored" not in err
+
+
+@pytest.mark.parametrize("error", [ValueError("SENSITIVE_FIXTURE"), OSError("SENSITIVE_FIXTURE")])
+def test_evaluation_cli_error_redacted(monkeypatch, capsys, error):
+    from crypto_advisor.cli import main
+    def fail():
+        raise error
+    monkeypatch.setattr("crypto_advisor.evaluation.evaluate_fixture", fail)
+    assert main(["--evaluation-demo"]) == 2
+    capture = capsys.readouterr()
+    assert not capture.out and "Advisor stopped:" in capture.err and "SENSITIVE_FIXTURE" not in capture.err

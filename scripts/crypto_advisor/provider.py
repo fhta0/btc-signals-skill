@@ -43,6 +43,11 @@ class CircuitBreaker:
                 raise CircuitOpenError("Provider circuit open")
             self._busy = True
 
+    def abort(self):
+        """Release a local preflight without changing provider health/cooldown."""
+        with self._lock:
+            self._busy = False
+
     def finish(self, success):
         with self._lock:
             if success:
@@ -52,6 +57,85 @@ class CircuitBreaker:
                 if self._failures >= self._threshold:
                     self._until = self._clock() + self._cooldown
             self._busy = False
+
+
+class _CallDeadline:
+    """One monotonic deadline, shared by caller and worker; cancel queued I/O.
+
+    The transport cutoff includes preflight work and leaves 10% for cleanup.
+    No lock is held over blocking work or network I/O.
+    """
+    def __init__(self, seconds, *, absolute=None, started=None):
+        started = time.monotonic() if started is None else started
+        self._deadline = min(started + seconds, absolute) if absolute is not None else started + seconds
+        self._transport_deadline = started + (self._deadline - started) * 0.9
+        self._lock = Lock()
+        self._cancelled = False
+        self._task = None
+        self._attempted = False
+
+    def _left(self, transport=True):
+        end = self._transport_deadline if transport else self._deadline
+        return 0 if self._cancelled else end - time.monotonic()
+
+    def remaining(self, *, transport=True):
+        with self._lock:
+            left = self._left(transport)
+            if left <= 0:
+                raise TimeoutError("Provider timeout")
+            return left
+
+    def bind(self):
+        with self._lock:
+            if self._left() <= 0:
+                raise TimeoutError("Provider timeout")
+            self._task = (asyncio.get_running_loop(), asyncio.current_task())
+
+    def unbind(self):
+        with self._lock:
+            self._task = None
+
+    def cancel(self):
+        with self._lock:
+            self._cancelled = True
+            task = self._task
+        if task is not None:
+            loop, active = task
+            try:
+                loop.call_soon_threadsafe(active.cancel)
+            except RuntimeError:  # worker loop already closed
+                pass
+
+    def admit(self):
+        """Recheck the cutoff at every transport admission, including generation."""
+        with self._lock:
+            if self._left() <= 0:
+                raise TimeoutError("Provider timeout")
+            self._attempted = True
+
+    def finish(self, breaker, success):
+        # Linearize breaker outcome against cancellation. A late response
+        # cannot turn a failed/expired half-open probe into a success.
+        with self._lock:
+            on_time = self._left() > 0
+            if self._attempted:
+                breaker.finish(success and on_time)
+            else:
+                breaker.abort()
+            return on_time
+
+
+def _provider_schema(stage):
+    """Conservative strict subset; full original validation remains local."""
+    def project(rule):
+        result = {k: v for k, v in rule.items()
+                  if k in ("type", "enum", "required", "additionalProperties")}
+        if "properties" in rule:
+            result["properties"] = {name: project(child) for name, child in rule["properties"].items()}
+        if "items" in rule:
+            result["items"] = project(rule["items"])
+        return result
+    return project(response_schema(stage))
 
 
 def _unique(items):
@@ -111,7 +195,8 @@ class OpenAIResponsesAdapter:
     def __init__(self, *, model: str, policy: RunPolicy, budget: PersistentBudget,
                  api_key: str | None = None, enabled: bool = False, transport=None,
                  breaker: CircuitBreaker | None = None):
-        if (type(model) is not str or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", model)
+        if (type(model) is not str or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", model)
+                or ".." in model or ".-" in model or "-." in model
                 or type(enabled) is not bool or type(policy) is not RunPolicy
                 or type(budget) is not PersistentBudget or
                 (breaker is not None and type(breaker) is not CircuitBreaker)):
@@ -123,10 +208,14 @@ class OpenAIResponsesAdapter:
         if enabled and (not policy.allow_external or type(api_key) is not str
                         or not re.fullmatch(r"[!-~]{1,512}", api_key)):
             raise ValueError("Explicit external policy and key required")
-        self.model_version = model
+        self._model_version = model
         self._policy, self._budget, self._key = policy, budget, api_key
         self._enabled, self._transport = enabled, transport
         self._breaker = breaker if breaker is not None else CircuitBreaker()
+
+    @property
+    def model_version(self):
+        return self._model_version
 
     def authorized(self, policy, budget):
         return self._enabled and policy == self._policy and budget is self._budget and policy.allow_external
@@ -135,42 +224,78 @@ class OpenAIResponsesAdapter:
         return self._enabled and self._breaker.available()
 
     def invoke(self, request: StageRequest):
+        return self._invoke_with_deadline(request, None)
+
+    def _invoke_with_deadline(self, request, control):
+        started = time.monotonic()
         if not self._enabled or not self._policy.allow_external:
             raise ValueError("External provider disabled")
         if (type(request) is not StageRequest or request.max_input_tokens != self._policy.max_input_tokens
                 or request.max_output_tokens != self._policy.max_output_tokens
                 or type(request.timeout_seconds) not in (int, float) or not isfinite(request.timeout_seconds)
                 or not 0 < request.timeout_seconds <= self._policy.stage_seconds
+                or (request.deadline_monotonic is not None and (
+                    type(request.deadline_monotonic) not in (int, float) or not isfinite(request.deadline_monotonic)))
                 or request.schema_json != canonical(response_schema(request.stage))):
             raise ValueError("Invalid provider request")
-        self._breaker.enter()
-        ok = False
+        if control is None:
+            control = _CallDeadline(request.timeout_seconds, absolute=request.deadline_monotonic, started=started)
+        entered = ok = False
         try:
-            # Bind to the exact immutable request created by the runner. Claim
-            # before network; a replay of an already claimed ticket fails.
+            control.remaining()
             _validate_projection(request)
+            control.remaining()
+            self._breaker.enter()
+            entered = True
+            control.remaining()
             self._budget.claim(request.reservation_id,
                                self._policy.cost(request.max_input_tokens, request.max_output_tokens),
                                request_fingerprint(request, self.model_version))
-            reply = asyncio.run(self._request(request))
+            control.remaining()
+            reply = asyncio.run(self._request(request, control))
+            control.remaining()
             ok = True
-            return reply
-        except TimeoutError:
+        except (TimeoutError, asyncio.CancelledError):
             raise TimeoutError("Provider timeout") from None
+        except CircuitOpenError:
+            raise
         except Exception:
             raise ValueError("Provider call failed") from None
         finally:
-            self._breaker.finish(ok)
+            if entered:
+                on_time = control.finish(self._breaker, ok)
+        if not on_time:
+            raise TimeoutError("Provider timeout")
+        return reply
 
-    async def _request(self, request):
-        import httpx  # lazy; no network import on offline CLI
-        # Reserve part of the caller wait for cancellation/closing the transport.
-        deadline = request.timeout_seconds * 0.9
+    async def _request(self, request, control):
+        import httpx  # lazy; includes cold import in the shared cutoff
+        control.remaining()
         common = {"model": self.model_version, "input": request.payload_json,
                   "instructions": "Use only the supplied sealed research data and exact schema. No tools or orders.",
                   "text": {"format": {"type": "json_schema", "name": "research_stage",
-                                      "strict": True, "schema": json.loads(request.schema_json)}}}
+                                      "strict": True, "schema": _provider_schema(request.stage)}}}
+
+        class GuardedTransport(httpx.AsyncBaseTransport):
+            def __init__(self, inner):
+                self.inner = inner
+
+            async def handle_async_request(self, outgoing):
+                control.admit()
+                return await self.inner.handle_async_request(outgoing)
+
+            async def __aenter__(self):
+                await self.inner.__aenter__()
+                return self
+
+            async def __aexit__(self, *args):
+                await self.inner.__aexit__(*args)
+
+            async def aclose(self):
+                await self.inner.aclose()
+
         async def post(client, path, body):
+            control.remaining()
             async with client.stream("POST", path, json=body) as response:
                 response.raise_for_status()
                 if response.headers.get("Content-Encoding", "identity").lower().strip() != "identity":
@@ -181,23 +306,31 @@ class OpenAIResponsesAdapter:
                     if len(data) > _MAX_PROVIDER_BYTES:
                         raise ValueError("Provider response too large")
                 return _decode(data)
+        control.bind()
         try:
-            async with asyncio.timeout(deadline):
-                async with httpx.AsyncClient(base_url=_ENDPOINT, transport=self._transport, trust_env=False,
-                        follow_redirects=False, timeout=httpx.Timeout(deadline),
+            left = control.remaining()
+            async with asyncio.timeout(left):
+                inner = self._transport if self._transport is not None else httpx.AsyncHTTPTransport(
+                    trust_env=False, retries=0)
+                async with httpx.AsyncClient(base_url=_ENDPOINT, transport=GuardedTransport(inner), trust_env=False,
+                        follow_redirects=False, timeout=httpx.Timeout(left),
                         headers={"Authorization": "Bearer " + self._key, "Accept-Encoding": "identity"}) as client:
                     count = await post(client, "/v1/responses/input_tokens", common)
+                    control.remaining()
                     tokens = count.get("input_tokens")
                     if count.get("object") != "response.input_tokens" or type(tokens) is not int or not 0 < tokens <= request.max_input_tokens:
                         raise ValueError("Input token cap exceeded or unknown")
                     result = await post(client, "/v1/responses", {**common, "store": False,
                                         "max_output_tokens": request.max_output_tokens, "truncation": "disabled",
                                         "tools": [], "tool_choice": "none"})
+            control.remaining()
             return self._parse(result, request)
-        except (TimeoutError, httpx.TimeoutException):
+        except (TimeoutError, httpx.TimeoutException, asyncio.CancelledError):
             raise TimeoutError("Provider timeout") from None
         except (httpx.HTTPError, ValueError, TypeError, KeyError, RecursionError, UnicodeError):
             raise ValueError("Provider call failed") from None
+        finally:
+            control.unbind()
 
     def _parse(self, result, request):
         if (result.get("object") != "response" or result.get("status") != "completed"

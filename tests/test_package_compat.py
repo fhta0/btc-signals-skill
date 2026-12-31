@@ -168,3 +168,16 @@ def test_research_demo_error_redacted(error):
         assert new_main(["--research-demo"]) == 2
     assert not out.getvalue() and "Advisor stopped:" in err.getvalue()
     assert "SENSITIVE_FIXTURE" not in err.getvalue()
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "cp1252"])
+def test_evaluation_demo_encoding(encoding):
+    with patch("httpx.AsyncClient", side_effect=AssertionError("no network")), \
+         patch("urllib.request.urlopen", side_effect=AssertionError("no network")):
+        code, raw, report = invoke(new_main, ["--evaluation-demo"], encoding)
+    assert code == 0 and raw.isascii()
+    assert report["evaluation_version"] == "2.2c.2"
+    assert report["paired_cases"] == 5 and not report["investment_performance_measured"]
+    for mode in ("single", "team"):
+        assert report["aggregate"][mode]["cost_usd"] == "0"
+        assert report["aggregate"][mode]["external_model_calls"] == 0
