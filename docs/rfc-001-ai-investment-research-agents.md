@@ -156,6 +156,38 @@ C. 三 Agent 研究/审查/决策 + 确定性风险引擎。
 5. 是否认可先离线/影子验证，再配置每小时调度、真实邮件、模型费用上限和最终私有部署？
 6. 是否有现有工具或数据源应先复用（而非新增依赖）？是否需要调整阶段范围、成本控制或验收标准？
 
+## 11. 项目统一命名与兼容迁移（拟议，待评审）
+
+2026-12-31：项目所有者同意将命名升级纳入本 RFC；当前仅批准设计方向，实际迁移待评审通过。
+
+### 11.1 命名与定位
+
+| 对象 | 目标名称 |
+| --- | --- |
+| GitHub 仓库（原 `fhta0/btc-signals-skill`） | `fhta0/crypto-investment-advisor` |
+| 产品 | Crypto Investment Advisor |
+| Python 包（未来新增/重构） | `crypto_advisor` |
+| ChatGPT / Codex Skill | `crypto-investment-advisor` |
+| 原 BTC Signals | 保留为量化策略模块 |
+
+项目描述：An AI-powered, multi-agent crypto investment research and advisory system with portfolio intelligence, risk management, and continuous learning.
+
+建议新增包的模块命名采用 `crypto_advisor.agents`、`crypto_advisor.strategies`、`crypto_advisor.risk`、`crypto_advisor.storage`，统一包根而不是同时引入另一个 `advisor` 命名空间。这是目标结构，并不要求立即迁移现有脚本。本项目始终仅提供只读研究及决策支持；不新增订单、撤单、提币、转账或自动交易能力，也不承诺收益。“continuous learning”指通过记录、评估及人工批准的改进建议形成反馈闭环，不是自动修改生产策略。
+
+### 11.2 迁移顺序
+
+1. 在现有 PR 内评审本节；保持现有仓库名称、分支及运行入口不变，保留原代码与 Git 历史。
+2. 合并或明确处理当前 PR 后，盘点仓库链接、clone remote、本地配置的可信项目路径、CLI/脚本入口、Skill 引用、README、CLAUDE.md、CI、测试和部署配置；确认目标仓库名可用，核对第三方集成、工作流引用、权限与链接兼容性。
+3. 单独执行仓库重命名（不创建新仓库、不强推历史、不复制或读取真实密钥）；更新远程 URL、文档、CI 引用和受信任的本地 checkout 配置。外部已安装的 Skill 需单独验证/更新，不自动覆盖用户配置。旧 URL 兼容性须实际核验，不依赖重定向保证。
+4. Python 包/内部模块迁移可独立分阶段完成，先保留兼容脚本入口；将原信号策略纳入策略层并保留行为，避免将品牌变更和模型功能实现混入同一个不可逆步骤。
+5. 迁移后验证旧版入口与新入口、原有测试、CI、只读门禁及无密钥离线测试；检查 PR、链接、工作流和本地 Skill 集成，确保私有 SQLite、账户快照、配置和密钥仍在授权环境内。若失败先暂停后续发布，恢复兼容配置或在满足权限和链接约束时恢复原仓库名。
+
+### 11.3 评审追加项
+
+- 是否同意以 `crypto-investment-advisor` 为统一仓库与 Skill 名称，并保留 BTC Signals 策略兼容？
+- 是否同意将仓库重命名与 Python 包迁移分成独立变更，先通过文档评审、再执行迁移？
+- 现有外部依赖、部署、GitHub Actions 或本地 Skill 还有哪些引用必须兼容？请指出阻塞项及验证方法。
+
 ## 参考（架构设计时查阅）
 
 - OpenAI Agents SDK：[Agent orchestration](https://openai.github.io/openai-agents-python/multi_agent/)、[Tools / agents as tools](https://openai.github.io/openai-agents-python/tools/)、[Guardrails](https://openai.github.io/openai-agents-python/guardrails/)、[Tracing](https://openai.github.io/openai-agents-python/tracing/)
