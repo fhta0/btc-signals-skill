@@ -294,3 +294,13 @@ and never perform retention cleanup. A structurally valid nonpositive equity
 produces an auditable permanent NAV break.
 No real account, paid model, mail or automatic trading is available in this
 supervisor; no cloud service deployed.
+
+### V2.5c-1 private account reconciliation (offline-verified contract)
+
+The new `account_readonly` adapter and `account_ledger` are explicitly local
+Python APIs, not public CLI or model inputs. Fixed signed GETs, dedicated
+funding/trading pagination, owner-private hourly history, exact candidate
+cashflow reconciliation and fixture NAV/risk checks; default live access
+is refused before credentials or transport are opened. Real NAV remains
+unknown pending actual exchange finality and valuation boundary verification.
+See [design and limitations](docs/v2.5c1-account-reconciliation.md).

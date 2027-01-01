@@ -688,3 +688,51 @@ def test_cli_init_tick_history_encoding_and_errors(tmp_path, monkeypatch, capsys
             m.setattr("crypto_advisor.cli.write_json", fail)
             assert main(history) == 2
         assert "SYNTHETIC_PRIVATE" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bad", [
+    (0,Fraction(1),Fraction(1),Fraction(0)),
+    (-10,Fraction(1),Fraction(1),Fraction(0)),
+    (100,Fraction(1),None,None),
+    (100,None,Fraction(1),Fraction(0)),
+    (100,Fraction(1),Fraction(1,2),Fraction(0)),
+])
+def test_chain_constructor_rejects_inconsistent_state(bad):
+    with pytest.raises(ValueError):
+        pf.Chain(START,*bad)
+
+
+@pytest.mark.parametrize("claim", [True,False])
+def test_window_outside_with_pending_job_maintains(state,claim):
+    _,clock,s=state
+    s.tick()
+    if claim:
+        s.claim()
+    clock.now+=q.WINDOW
+    assert s.run_once()["jobs"]["expired"]==1
+
+
+def test_rounding_odd_and_cross_integer():
+    scale=10**18
+    assert pf._display(Fraction(7,2*scale))=="0.000000000000000004"
+    assert pf._display(Fraction(-7,2*scale))=="-0.000000000000000004"
+    assert pf._display(Fraction(2*scale-1,2*scale))=="1"
+
+
+def test_rollback_audit_clock_marks_fresh_record_stale(state):
+    directory,clock,s=state
+    clock.now+=10
+    assert s.run_once()["latest_fresh"]
+    clock.now-=1
+    archived=pr.ResearchScheduler(directory,clock=clock)
+    assert not archived.status()["latest_fresh"]
+
+
+def test_window_outside_with_retention_due(tmp_path):
+    directory=config(tmp_path/"private",retention_days=1)
+    clock=Clock()
+    s=pr.ResearchScheduler(directory,create=True,clock=clock)
+    assert s.run_once()["jobs"]["succeeded"]==1
+    clock.now+=86400+q.WINDOW
+    result=s.run_once()
+    assert result["jobs"]["succeeded"]==0 and result["total_records"]==1

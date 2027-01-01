@@ -29,6 +29,7 @@ MODULES = {
     "crypto_advisor/forward_demo.py",
     "crypto_advisor/scheduler.py", "crypto_advisor/scheduler_demo.py",
     "crypto_advisor/portfolio_fixture.py", "crypto_advisor/persistent_research.py", "crypto_advisor/persistent_demo.py",
+    "crypto_advisor/account_readonly.py", "crypto_advisor/account_ledger.py",
     "advisor/__init__.py", "advisor/account.py", "advisor/client.py", "advisor/config.py",
     "advisor/demo.py", "advisor/errors.py", "advisor/history.py", "advisor/market.py",
     "advisor/notifications.py", "advisor/public_cli.py", "advisor/risk.py", "advisor/snapshot.py",
@@ -121,6 +122,7 @@ with redirect_stdout(io.StringIO()):
     assert main(["--forward-demo"]) == 0
 assert "advisor.client" not in sys.modules and "advisor.market" not in sys.modules
 assert "crypto_advisor.forward_account" not in sys.modules
+assert "crypto_advisor.account_readonly" not in sys.modules and "crypto_advisor.account_ledger" not in sys.modules
 import crypto_advisor, advisor, datasource
 for package in (crypto_advisor, advisor, datasource):
     assert Path(package.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
@@ -170,6 +172,23 @@ assert main(["--scheduler-tick", str(outside)]) == 0
 assert main(["--persistent-research-init", str(outside)]) == 0
 assert main(["--persistent-research-tick", str(outside)]) == 0
 assert main(["--persistent-research-history", str(outside)]) == 0
+from crypto_advisor.account_ledger import AccountLedger, DB_NAME as ACCOUNT_DB
+from crypto_advisor.account_readonly import OKXReadOnly
+try:
+    AccountLedger(inside, create=True)
+except ValueError:
+    pass
+else:
+    raise AssertionError("Account store permitted package path")
+assert not (inside / ACCOUNT_DB).exists()
+store = AccountLedger(outside, create=True)
+assert store.history()["total_records"] == 0
+try:
+    OKXReadOnly()
+except ValueError:
+    pass
+else:
+    raise AssertionError("Default private account authorization bypass")
 """
     run([python, "-I", "-c", flat_probe, flat, outside], outside)
     print("Isolated installed wheel: both entrypoints match legacy demo byte-for-byte; "

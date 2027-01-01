@@ -167,3 +167,39 @@ Accepted three non-blocking test enhancements, unchanged in the reviewed merge:
 - [x] Add five regression groups and flat installation research CLI checks.
 - [ ] Production host throughput, clock/lease headroom under load, and
   independent archival/checkpoint verification remain deployment gates.
+
+## PR #9 second review (merged 21ad285; reviewed 685c8fd)
+
+- [x] Validate exported synthetic Chain construction: positive equity for known
+  NAV, valid peak/max drawdown and all-null unknown state.
+- [x] Window-outside pending running/queued tasks fall back to write maintenance.
+- [x] Odd half-even and integer-crossing exact rounding.
+- [x] Backward audit clock within existing freshness window remains stale.
+
+## V2.5c-1 account ingestion gates
+
+- [x] Fixed OKX GET allowlist, separate timestamp/bill-ID pagination, explicit
+  live authorization gate, scoped pseudonymous local snapshot ledger and
+  conservative per-currency reconciliation using MockTransport.
+- [ ] Independently confirm live regional endpoint/permission, coherent valuation
+  times, funding valuation and balance semantics, bill finality/watermark and
+  coverage (including subaccounts, fees, earn, fiat and supported bill types).
+  Real NAV remains unknown until these gates are satisfied. Do not infer USD from USDT.
+- [ ] Production timer authorization, backup/restore, independent checkpoints,
+  retained account scope, capacity/rotation and operational throughput.
+
+## PR #10 first review remediation
+
+- [x] M-1: separate account last-change time and local receipt times; shared
+  bounded skew validation, preserve bounded pre-slot/future observations as
+  unknown, accept old/empty uTime, keep strict proof boundaries.
+- [x] L-1: propagate committed clock watermark; reject rollback before
+  authentication and idempotent return.
+- [x] L-2: retain interval-local trading sequence after numeric cursor
+  validation; distinguish unknown transfer codes from pagination failures.
+- [x] N-2: reject demo configuration in both modes, remove dead header branch.
+- [x] Six suggested test groups plus timestamp, scope and replay regressions.
+- [ ] N-1 / L-2 calibration: separately authorized read-only samples to measure
+  valuation disagreement and cross-ledger transfer timestamp offsets; assess
+  bounded absolute/relative equity tolerance and uniquely matched transfer legs.
+  Current cent tolerance and exact pairing unchanged; no live NAV attestation.

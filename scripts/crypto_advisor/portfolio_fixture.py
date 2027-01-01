@@ -152,6 +152,20 @@ class Chain:
     peak: Fraction | None
     max_drawdown: Fraction | None
 
+    def __post_init__(self):
+        _slot(self.slot)
+        if self.equity is not None:
+            _integer(self.equity, -_MAX_CENTS)
+        if self.nav is None:
+            if self.peak is not None or self.max_drawdown is not None:
+                _reject()
+        elif (self.equity is None or self.equity <= 0
+              or type(self.nav) is not Fraction or type(self.peak) is not Fraction
+              or type(self.max_drawdown) is not Fraction
+              or not Fraction(1, _LIMIT) <= self.nav <= self.peak <= _LIMIT
+              or not (self.peak-self.nav)/self.peak <= self.max_drawdown <= 1):
+            _reject()
+
 
 def reconcile(slot, account, statement, prior=None):
     """Replay one exact synthetic interval; unknown breaks the chain permanently."""
