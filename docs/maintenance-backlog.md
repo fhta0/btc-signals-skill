@@ -261,3 +261,27 @@ Accepted three non-blocking test enhancements, unchanged in the reviewed merge:
   retained signed labels and split commitment. Real certificate remains
   impossible to grant in this slice; approve live data and threshold change
   separately. No private data or credentials in public CI.
+
+
+## PR #12 first review remediation
+
+- [x] M-1: quote observation age and observation-to-receipt latency anchored
+  to the valuation/observation, not late research or label cutoff. Preserve
+  historical depeg diagnostics; reject future data and flag late receipt.
+- [x] M-2: strictly after last training label availability for all holdout
+  sample times, candidate legs, and quote observation times; reject equality.
+- [x] L-1: supported linear swap margin and instrument quote/settlement currency
+  both checked, with no new instrument/scope admission.
+- [x] L-2: exact finite-decimal priced-component value and separate stablecoin
+  liability face-floor stress scenario; uncovered amounts never filled/netted.
+- [x] N-1: exact version/hash/nullable candidate integer-list grid validation
+  before frozen plan comparison; sanitized invalid-input rejection.
+- [x] N-2: nonpure and failed quote/valuation components explicitly counted as
+  unknown and unverified USD; document overlapping diagnostic counters.
+- [x] Five regression groups: false and missed transfer/label scoring, quote
+  age/latency/skew/spread and delayed labels, strict internal feature split,
+  funding/spot USD band and pure USD live rejection, exact decimal values and
+  independent liability/collateral stress with uncovered components.
+- [ ] Actual independent sources, account completeness, label custody and
+  signed live certification remain separate authorized validation work;
+  existing production equity/transfer proof and real NAV hard denial unchanged.

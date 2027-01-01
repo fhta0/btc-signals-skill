@@ -11,7 +11,7 @@ import os
 from .account_readonly import exact, number, ms, currency
 from .account_ledger import _digest
 from .personal_research import _archive, _market, _cutoff_ms, _reject, FRESH_MS
-from .contracts import Market, Origin, canonical
+from .contracts import Market, Origin
 
 VERSION = "2.5c3.0"
 COINS = ("USDT", "USDC")
@@ -69,7 +69,7 @@ def _quotes(quotes, valuation_ms, cutoff_ms):
     result = {}
     for coin in COINS:
         entries = [observations.get((coin, source)) for source in SOURCES]
-        if any(e is None or valuation_ms-e[1] > QUOTE_AGE_MS or cutoff_ms-e[2] > QUOTE_AGE_MS for e in entries):
+        if any(e is None or valuation_ms-e[1] > QUOTE_AGE_MS or e[2]-e[1] > QUOTE_AGE_MS for e in entries):
             result[coin] = ("unknown", None)
             continue
         a,b = entries
@@ -91,15 +91,39 @@ def stablecoin_report(quotes, *, valuation_ms, cutoff_ms):
     return {c:status for c,(status,_) in _quotes(quotes,valuation_ms,cutoff_ms).items()}
 
 
+def _decimal_string(value):
+    """Exact finite decimal from sums/products of bounded decimal inputs.
+
+    Avoid Decimal context rounding and exponent or rational-slash notation.
+    The denominator of a decimal-only arithmetic result has only factors 2/5.
+    """
+    numerator,denominator=value.numerator,value.denominator
+    twos=fives=0
+    while denominator%2==0:
+        denominator//=2; twos+=1
+    while denominator%5==0:
+        denominator//=5; fives+=1
+    if denominator!=1:
+        _reject()
+    scale=max(twos,fives)
+    digits=str(abs(numerator)*2**(scale-twos)*5**(scale-fives)).zfill(scale+1)
+    if scale:
+        digits=digits[:-scale]+"."+digits[-scale:]
+        digits=digits.rstrip("0").rstrip(".")
+    return ("-" if numerator<0 else "")+digits
+
+
 def collateral_report(components, quotes, *, valuation_ms, cutoff_ms):
     """Synthetic independent inventory exercise, not evidence of completeness.
 
     Report coverage separately for collateral and liabilities, value collateral
     at the lower observed USD price and liabilities at the higher price; do not
     net liabilities away or treat a depegged/disputed quote as verified.
+    Report a separate scenario floor at USD 1 for priced stablecoin debt,
+    without asserting parity or valuing any otherwise uncovered component.
     """
     prices=_quotes(quotes,valuation_ms,cutoff_ms)
-    totals={role:{"valued":0,"uncovered":0,"usd_value":Fraction(0)}
+    totals={role:{"valued":0,"uncovered":0,"usd_value":Fraction(0),"face_floor":Fraction(0)}
             for role in ("collateral","liability")}
     seen=set()
     for row in _rows(components,256):
@@ -119,12 +143,17 @@ def collateral_report(components, quotes, *, valuation_ms, cutoff_ms):
         else:
             totals[role]["valued"]+=1
             totals[role]["usd_value"]+=amount*band[0 if role=="collateral" else 1]
-    # Values are exact rational strings and synthetic only; no ratio or
-    # adequacy claim is made even with a fully quoted supplied inventory.
-    return {"origin":"fixture","inventory_completeness":"unverified",
-            "roles":{k:{"valued_components":x["valued"],"uncovered_components":x["uncovered"],
-                        "observed_component_value_usd":str(x["usd_value"]) if x["valued"] else None}
-                     for k,x in totals.items()},
+            if role=="liability":
+                totals[role]["face_floor"]+=amount*(max(band[1],Fraction(1)) if ccy in COINS else band[1])
+    # Values are exact finite decimal strings, synthetic priced components only.
+    # The separate floor is a stress scenario, not a quote or adequacy proof.
+    roles={k:{"valued_components":x["valued"],"uncovered_components":x["uncovered"],
+              "observed_component_value_usd":_decimal_string(x["usd_value"]) if x["valued"] else None}
+           for k,x in totals.items()}
+    debt=totals["liability"]
+    roles["liability"]["face_floor_component_value_usd"]=(
+        _decimal_string(debt["face_floor"]) if debt["valued"] else None)
+    return {"origin":"fixture","inventory_completeness":"unverified","roles":roles,
             "real_nav_authorized":False}
 
 
@@ -165,23 +194,25 @@ def _coverage(snapshot, scopes, prices):
             liabilities+=1
         if ccy=="USD":
             if cash!=units or units!=usd or min(cash,units,usd)<0:
-                nonpure+=1
+                nonpure+=1; unknown_assets+=1; unverified_usd+=1
             continue
         if ccy in COINS: stable_assets+=1
         if not (spot is not None and spot==cash==units>0 and usd>0):
-            nonpure+=1
+            # Counts overlap intentionally: unsupported nonpure balances
+            # also have unknown coverage and an unverified USD valuation.
+            nonpure+=1; unknown_assets+=1; unverified_usd+=1
             continue
         if ccy in COINS:
             band=price(ccy)
             if band is None or not band[0]*units-Fraction(1,100)<=usd<=band[1]*units+Fraction(1,100):
-                unknown_assets+=1
+                unknown_assets+=1; unverified_usd+=1
         else:
             unverified_usd+=1
             if (ccy+"-USDT",Market.SPOT) not in scopes:
                 unknown_assets+=1
     for x in snapshot["positions"]:
         if (x["instType"]!="SWAP" or (x["instId"],Market.SWAP) not in scopes
-                or price(x["ccy"]) is None):
+                or price(x["ccy"]) is None or price(x["instId"].split("-")[1]) is None):
             uncovered_settlement+=1
     funding_disagreement=(funding_priced and not
         funding_low-Fraction(1,100)<=exact(snapshot["valuation"]["funding"])<=funding_high+Fraction(1,100))
@@ -319,12 +350,23 @@ def freeze_calibration(training, *, holdout_commitment):
 def evaluate_holdout(training, holdout, plan):
     """Recompute frozen plan; never refit on holdout; no production approval."""
     _shape(plan,"version training_digest holdout_commitment candidate")
+    if type(plan["version"]) is not str or plan["version"]!=VERSION:
+        _reject()
+    _hash(plan["training_digest"])
     commitment=_hash(plan["holdout_commitment"])
+    candidate=plan["candidate"]
+    if candidate is not None and (type(candidate) is not list or len(candidate)!=3
+            or any(type(x) is not int for x in candidate)
+            or any(x not in grid for x,grid in zip(candidate,(CENTS,BPS,WINDOWS)))):
+        _reject()
     frozen=freeze_calibration(training,holdout_commitment=commitment)
     tr,te=_dataset(training),_dataset(holdout)
-    if canonical(frozen)!=canonical(plan) or _digest(holdout)!=commitment:
+    if frozen!=plan or _digest(holdout)!=commitment:
         _reject()
-    if ({x[0] for x in tr}&{x[0] for x in te} or max(x[2] for x in tr)>=min(x[1] for x in te)):
+    train_end=max(x[2] for x in tr)
+    if ({x[0] for x in tr}&{x[0] for x in te} or train_end>=min(x[1] for x in te)
+            or any(leg[2]<=train_end for x in te for leg in x[6]+x[7])
+            or any(q["observed_ms"]<=train_end for case in holdout for q in case["quotes"])):
         _reject()
     candidate=frozen["candidate"]
     errors=None if candidate is None else _score(te,*candidate)
