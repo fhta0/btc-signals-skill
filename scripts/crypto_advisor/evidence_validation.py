@@ -8,12 +8,12 @@ from fractions import Fraction
 from collections import defaultdict
 
 from . import account_readonly as a, readiness as r
-from .account_validation import _shape, _hash, COINS
+from .account_validation import _shape, _hash, COINS, DEPEG
 from .account_ledger import _digest
 from .contracts import canonical
 from .public_quotes import quote_report, SOURCES
 
-VERSION = "2.5d2.0"
+VERSION = "2.5d2.1"
 LOCAL_GATE = "OKX_ADVISOR_V25D2_EVIDENCE"
 LIVE_GATE = "OKX_ADVISOR_V25D2_LIVE_EVIDENCE"
 ASSETS = ("funding","trading","earn","classic")
@@ -36,7 +36,9 @@ def consent(allow_local, origin=None, allow_live=False):
 
 
 def _decimal(value, *, signed=False):
-    return a.exact(a.number(value,signed=signed))
+    normalized=a.number(value,signed=signed)
+    if value!=normalized: a.reject()
+    return a.exact(normalized)
 
 
 def _positive(value):
@@ -69,14 +71,20 @@ def _bands(batch, valuation):
 def _valued(rows, bands):
     out={}
     for row in _bounded(rows,MAX_ROWS):
-        _shape(row,"ccy amount usd")
         ccy=a.currency(row["ccy"])
+        _shape(row,"ccy amount usd market_usd" if ccy in bands else "ccy amount usd")
         if ccy in out: a.reject()
         amount,usd=_positive(row["amount"]),_positive(row["usd"])
         if ccy=="USD" and amount!=usd: a.reject()
         if ccy in bands:
             lo,hi=bands[ccy]
-            if not lo*amount<=usd<=hi*amount: a.reject()
+            # Independently priced market risk is distinct from exchange book
+            # USD. Bound market mark by the observed band with a cent of
+            # representational rounding, and book mark by the existing
+            # normal/depeg sanity envelope, not by another venue's last trade.
+            market=_positive(row["market_usd"])
+            if not lo*amount-CENT<=market<=hi*amount+CENT: a.reject()
+            if not (1-DEPEG)*amount-CENT<usd<(1+DEPEG)*amount+CENT: a.reject()
         out[ccy]=(amount,usd)
     if [x["ccy"] for x in rows]!=sorted(out): a.reject()
     return out
@@ -94,12 +102,21 @@ def _account(row,valuation,bands,from_ms):
         a.reject()
     dims=row["dimensions"]
     if type(dims) is not dict or set(dims)!=set(DIMENSIONS): a.reject()
+    _bounded(dims["positions"],MAX_ROWS)
     values={d:_valued(dims[d],bands) for d in (*ASSETS,"collateral","liabilities")}
     assets=values["trading"]; debt=values["liabilities"]
     # Collateral is a subset of existing gross trading assets, never additional equity.
     for ccy,(units,usd) in values["collateral"].items():
         if ccy not in assets or units>assets[ccy][0] or usd>assets[ccy][1]: a.reject()
-        if usd*assets[ccy][0]!=units*assets[ccy][1]: a.reject()
+        # Compare exact rationals in USD; a partial valuation can be a
+        # repeating decimal. Only representation rounding is tolerated.
+        _close(usd,units*assets[ccy][1]/assets[ccy][0])
+        if units==assets[ccy][0] and usd!=assets[ccy][1]: a.reject()
+        if ccy in bands:
+            gross_market=_positive(next(x["market_usd"] for x in dims["trading"] if x["ccy"]==ccy))
+            pledged_market=_positive(next(x["market_usd"] for x in dims["collateral"] if x["ccy"]==ccy))
+            if pledged_market>gross_market or (units==assets[ccy][0] and pledged_market!=gross_market): a.reject()
+            _close(pledged_market,units*gross_market/assets[ccy][0])
     funding={x["ccy"]:_decimal(x["bal"]) for x in p["funding"] if _decimal(x["bal"])!=0}
     if funding!={k:v[0] for k,v in values["funding"].items()}: a.reject()
     _close(_sum_usd(values["funding"]),_decimal(p["valuation"]["funding"]))
@@ -154,6 +171,12 @@ def _manifest(m,mode,valuation,cutoff,bands):
     for row in _bounded(m["accounts"],MAX_ACCOUNTS):
         eq,flows=_account(row,valuation,bands,m["from_ms"])
         tag=row["scope_tag"]
+        if tag==mode["scope_tag"]:
+            positions=row["projection"]["positions"]
+            if mode["account_mode"]=="1" and positions: a.reject()
+            side=mode["position_mode"]
+            if any(p["posSide"] not in (("net",) if side=="net_mode" else ("long","short") if side=="long_short_mode" else ()) for p in positions):
+                a.reject()
         if tag in accounts: a.reject()
         accounts[tag]=eq
         for ident,f,amount,usd in flows:
@@ -170,13 +193,22 @@ def _manifest(m,mode,valuation,cutoff,bands):
 def dimension_manifest(primary, quote_batch):
     """Canonical signed dimension digests for a normalized manifest; no signing."""
     out={}
+    # Signers must normalize rather than silently accept alternate spellings.
+    for row in primary["accounts"]:
+        dims=row["dimensions"]
+        for d in (*ASSETS,"collateral","liabilities"):
+            for value in dims[d]:
+                _positive(value["amount"]); _positive(value["usd"])
+                if "market_usd" in value: _positive(value["market_usd"])
+        for flow in dims["cash_flows"]:
+            _decimal(flow["amount"],signed=True); _decimal(flow["usd"],signed=True)
     for d in DIMENSIONS:
         data=[{"scope_tag":x["scope_tag"],"rows":x["dimensions"][d]} for x in primary["accounts"]]
         out[d]={"status":"complete" if any(x["rows"] for x in data) else "verified_empty",
-                "evidence_hash":_digest({"dimension":d,"valuation_ms":primary["valuation_ms"],"accounts":data})}
+                "evidence_hash":_digest({"version":VERSION,"dimension":d,"valuation_ms":primary["valuation_ms"],"accounts":data})}
     tags=[x["scope_tag"] for x in primary["accounts"] if x["scope_tag"]!=primary["scope_tag"]]
     out["subaccounts"]={"status":"complete" if tags else "verified_empty",
-                        "evidence_hash":_digest({"dimension":"subaccounts","accounts":tags,"valuation_ms":primary["valuation_ms"]})}
+                        "evidence_hash":_digest({"version":VERSION,"dimension":"subaccounts","accounts":tags,"valuation_ms":primary["valuation_ms"]})}
     out["stablecoin_quotes"]={"status":"complete","evidence_hash":_digest(quote_batch)}
     return out
 

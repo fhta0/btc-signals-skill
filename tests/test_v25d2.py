@@ -1,5 +1,6 @@
 """Offline evidence content, separate revocations and rollback regression."""
 from copy import deepcopy
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import sys
@@ -22,7 +23,7 @@ def _account(tag, *, funding="100", trading="900", debt="10", earn="20", classic
     def asset(n): return {"ccy":"USD","amount":n,"usd":n}
     def rows(n): return [asset(n)] if Decimal(n)>0 else []
     gross=plus(trading,debt)
-    pos={"instType":"SWAP","instId":"BTC-USDT-SWAP","posSide":"long","ccy":"USDT",
+    pos={"instType":"SWAP","instId":"BTC-USDT-SWAP","posSide":"net","ccy":"USDT",
          "pos":"1","notionalUsd":"100","upl":"2","markPx":"100"}
     projection={"valuation_ms":T,"trading_ms":T,"valuation":{"funding":funding,"trading":trading,"earn":earn,"classic":classic},
                 "all_accounts_total":plus(funding,trading,earn,classic),"trading_equity":trading,
@@ -165,7 +166,7 @@ def journal(tmp_path,evidence,monkeypatch):
     monkeypatch.setenv(e.LOCAL_GATE,"1")
     directory=tmp_path/"private";directory.mkdir(mode=0o700)
     cfg=directory/q.CONFIG_NAME;cfg.write_text("{}",encoding="utf-8");cfg.chmod(0o600)
-    now=[T//1000]
+    now=[T]
     params=dict(scope_tag=p["mode"]["scope_tag"],origin="fixture",trust=trust)
     genesis=j.initial_checkpoint(**params)
     def open_store(checkpoint,create=False):
@@ -224,7 +225,7 @@ def test_tamper_and_read_has_no_write(journal):
     before=store.path.read_bytes()
     assert store.audit(expected_checkpoint=anchor)["revocations_current"]
     assert store.path.read_bytes()==before
-    with sqlite3.connect(store.path) as db: db.execute("UPDATE evidence_events SET payload='{}'")
+    with closing(sqlite3.connect(store.path)) as db, db: db.execute("UPDATE evidence_events SET payload='{}'")
     with pytest.raises(ValueError): open_store(anchor)
 
 
@@ -232,10 +233,10 @@ def test_expiry_and_clock_rollback(journal):
     store,gen,open_store,now,p,trust,keys=journal
     anchor=store.record_revocations(p["revocations"],expected_checkpoint=gen)["checkpoint"]
     anchor=store.record_candidate(p,expected_checkpoint=anchor)["checkpoint"]
-    now[0]+=1
+    now[0]+=1000
     audit=store.audit(expected_checkpoint=anchor)
     assert not audit["revocations_current"] and audit["current_candidates"]==0
-    now[0]-=2
+    now[0]-=2000
     with pytest.raises(ValueError): store.audit(expected_checkpoint=anchor)
 
 
@@ -244,3 +245,310 @@ def test_gates_checked_at_each_operation(journal,monkeypatch):
     monkeypatch.delenv(e.LOCAL_GATE,raising=False)
     with pytest.raises(ValueError): store.record_revocations(p["revocations"],expected_checkpoint=gen)
     with pytest.raises(ValueError): store.audit(expected_checkpoint=gen)
+
+
+def _both(p):
+    return (p["primary"]["accounts"][0],p["reference"]["accounts"][0])
+
+
+def _verify(p,trust,monkeypatch,now=T):
+    monkeypatch.setenv(e.LOCAL_GATE,"1")
+    return e.validate_evidence(p,trust=trust,now_ms=now,allow_local=True)["status"]
+
+
+def _stable(p,coin,case):
+    # Funding provides explicit units and exchange-book valuation. Gross
+    # trading balances, liabilities and collateral independently exercise
+    # stablecoin dimensions without changing the existing equity total.
+    amount,book,mark=("0.04","0.04","0.04") if case=="rounding" else ("1000","1000","1000.25")
+    prices=("0.9999","0.9999") if case=="rounding" else ("1.0002","1.0003")
+    for k,row in enumerate(x for x in p["quote_batch"]["quotes"] if x["pair"]==coin+"-USD"):
+        row["price"]=prices[k]
+    for row in _both(p):
+        proj=row["projection"]; dims=row["dimensions"]
+        proj["funding"]=[dict(ccy=coin,bal=amount,availBal=amount,frozenBal="0")]
+        proj["valuation"]["funding"]=book
+        proj["all_accounts_total"]="925.04" if case=="rounding" else "1925"
+        dims["funding"]=[dict(ccy=coin,amount=amount,usd=book,market_usd=mark)]
+        if case=="mixed":
+            # 910 gross - 10 liabilities = 900 book, market marks diverge.
+            proj["spot"]=[dict(ccy=coin,cashBal="900",eq="900",eqUsd="900",spotBal=None)]
+            dims["trading"]=[dict(ccy=coin,amount="910",usd="910",market_usd="910.2275")]
+            dims["liabilities"]=[dict(ccy=coin,amount="10",usd="10",market_usd="10.0025")]
+            dims["collateral"]=[dict(ccy=coin,amount="5",usd="5",market_usd="5.00125")]
+    return amount,book,mark
+
+
+@pytest.mark.parametrize("coin",["USDT","USDC"])
+@pytest.mark.parametrize("case",["rounding","mixed","outside_band","missing_market","wrong_book","depeg","wrong_net_book","collateral_market"])
+def test_stablecoin_independent_market_and_book(evidence,monkeypatch,coin,case):
+    p,trust,keys=evidence
+    _stable(p,coin,"rounding" if case=="rounding" else "mixed")
+    for row in _both(p):
+        dim=row["dimensions"]
+        if case=="outside_band": dim["funding"][0]["market_usd"]="1001"
+        elif case=="missing_market": del dim["funding"][0]["market_usd"]
+        elif case=="wrong_book":
+            # Signed statements match but book conversion itself is abnormal.
+            dim["funding"][0]["usd"]="1200"
+            row["projection"]["valuation"]["funding"]="1200"
+            row["projection"]["all_accounts_total"]="2125"
+        elif case=="wrong_net_book": dim["trading"][0]["usd"]="910.02"
+    if case=="depeg":
+        for quote in p["quote_batch"]["quotes"]:
+            if quote["pair"]==coin+"-USD": quote["price"]="0.98"
+    if case=="collateral_market":
+        # Both marks individually valid within rounding bands, but a pledged
+        # amount cannot round to a value inconsistent with the gross subset.
+        for row in _both(p):
+            row["dimensions"]["trading"][0]["market_usd"]="910.172" # exactly lower quote-band rounding boundary
+            row["dimensions"]["collateral"][0]["market_usd"]="5.011"
+    _sign_package(p,keys)
+    expected="fixture_evidence_candidate" if case in ("rounding","mixed") else "blocked"
+    assert _verify(p,trust,monkeypatch)==expected
+
+
+@pytest.mark.parametrize("value,expected",[("6666.67",True),("6666.66",True),("6666.68",False),("6666.65",False)])
+def test_non_usd_partial_collateral(evidence,monkeypatch,value,expected):
+    p,trust,keys=evidence
+    for row in _both(p):
+        proj=row["projection"]; dims=row["dimensions"]
+        proj["spot"]=[dict(ccy="BTC",cashBal="0.3",eq="0.3",eqUsd="20000",spotBal=None)]
+        proj["trading_equity"]="20000";proj["valuation"]["trading"]="20000";proj["all_accounts_total"]="20125"
+        dims["trading"]=[dict(ccy="BTC",amount="0.3",usd="20000")]
+        dims["liabilities"]=[]
+        dims["collateral"]=[dict(ccy="BTC",amount="0.1",usd=value)]
+    _sign_package(p,keys)
+    assert (_verify(p,trust,monkeypatch)=="fixture_evidence_candidate")==expected
+
+
+@pytest.mark.parametrize("level,mode,side,expected",[
+    ("1","","net",False),("1","net_mode","net",False),("2","net_mode","long",False),
+    ("2","long_short_mode","net",False),("2","long_short_mode","long",True),
+    ("2","long_short_mode","short",True),("2","net_mode","net",True),("1","","empty",True)])
+def test_master_position_mode(evidence,monkeypatch,level,mode,side,expected):
+    p,trust,keys=evidence
+    p["mode"].update(account_mode=level,position_mode=mode)
+    for k in ("primary","reference"):
+        row=next(x for x in p[k]["accounts"] if x["scope_tag"]==p["mode"]["scope_tag"])
+        pos=row["projection"]["positions"]; dims=row["dimensions"]
+        if side=="empty":
+            pos.clear();dims["positions"]=[];dims["settlement"]=[]
+        else:
+            pos[0]["posSide"]=side
+            dims["positions"]=deepcopy(pos)
+            dims["settlement"]=[dict(position_hash=_digest(pos[0]),ccy=pos[0]["ccy"])]
+    _sign_package(p,keys)
+    assert (_verify(p,trust,monkeypatch)=="fixture_evidence_candidate")==expected
+
+
+@pytest.mark.parametrize("bad",["100.00","+100","1e2","0100","-0"])
+@pytest.mark.parametrize("target",["amount","usd","cash_flow"])
+def test_noncanonical_values_never_sign_or_validate(evidence,monkeypatch,bad,target):
+    p,trust,keys=evidence
+    # Force equivalent spellings into both independently signed manifests.
+    # The public digest helper rejects before hashing; emulate a malicious
+    # signer bypassing that helper and verify the actual data gate too.
+    ds=deepcopy(p["inventory"]["body"]["dimensions"])
+    for row in _both(p):
+        if target=="cash_flow":
+            flow=row["dimensions"]["cash_flows"][0]
+            prefix="-" if flow["amount"].startswith("-") else ""
+            flow["amount"]={"100.00":prefix+"5.00","+100":prefix+"5.0" if prefix else "+5",
+                            "1e2":prefix+"5e0","0100":prefix+"05","-0":"-0"}[bad]
+        else: row["dimensions"]["funding"][0][target]=bad
+    with pytest.raises(ValueError): e.dimension_manifest(p["primary"],p["quote_batch"])
+    dim="cash_flows" if target=="cash_flow" else "funding"
+    rows=[{"scope_tag":x["scope_tag"],"rows":x["dimensions"][dim]} for x in p["primary"]["accounts"]]
+    ds[dim]["evidence_hash"]=_digest({"version":e.VERSION,"dimension":dim,"valuation_ms":T,"accounts":rows})
+    with monkeypatch.context() as mp:
+        mp.setattr(e,"dimension_manifest",lambda *a:ds)
+        _sign_package(p,keys)
+    assert _verify(p,trust,monkeypatch)=="blocked"
+
+
+@pytest.mark.parametrize("case",["left","future","too_long","external","external_id","collision"])
+def test_cashflow_windows_and_transfer_identity(evidence,monkeypatch,case):
+    p,trust,keys=evidence
+    for k in ("primary","reference"):
+        m=p[k]
+        if case=="too_long": m["from_ms"]=T-2*3600*1000-1
+        for idx,row in enumerate(m["accounts"]):
+            flows=row["dimensions"]["cash_flows"]
+            f=flows[0]
+            if case=="left": f["observed_ms"]=m["from_ms"]
+            elif case=="future": f["observed_ms"]=T+1
+            elif case in ("external","external_id"): f.update(kind="external",transfer_id=None if case=="external" else h("forbidden"))
+            elif case=="collision":
+                flows.append(dict(f,id=h("extra"+str(idx))))
+                flows.sort(key=lambda x:x["id"])
+    _sign_package(p,keys)
+    assert (_verify(p,trust,monkeypatch)=="fixture_evidence_candidate")==(case=="external")
+
+
+@pytest.mark.parametrize("which",["primary","reference","roster"])
+def test_statement_cannot_postdate_its_signature(evidence,monkeypatch,which):
+    p,trust,keys=evidence
+    p["cutoff_ms"]=T+2
+    p[which]["available_ms"]=T+1
+    _sign_package(p,keys)
+    _edit(p,keys,"certificate",cutoff_ms=T+2,available_ms=T+2,issued_ms=T+2)
+    _edit(p,keys,"revocations",available_ms=T+2)
+    # All V2.5d-1.1 signatures/ages valid; only the concrete statement is late.
+    assert r.evaluate_readiness(**{k:p[k] for k in KEYS},trust=trust,now_ms=T+2)["status"]=="fixture_candidate"
+    assert _verify(p,trust,monkeypatch,T+2)=="blocked"
+
+
+@pytest.mark.parametrize("which",["accounts","rows","projection","package"])
+def test_concrete_bounds_and_non_total_projection(evidence,monkeypatch,which):
+    p,trust,keys=evidence
+    if which=="package":
+        p["primary"]["source_hash"]="x"*e.MAX_PACKAGE
+        monkeypatch.setattr(r,"evaluate_readiness",lambda **kw:pytest.fail("size gate must precede signature verification"))
+    elif which=="accounts":
+        for k in ("primary","reference"):
+            rows=p[k]["accounts"]
+            for i in range(e.MAX_ACCOUNTS-1):
+                new=_account(h("bounded"+str(i)));rows.append(new)
+            rows.sort(key=lambda x:x["scope_tag"])
+        p["roster"]["accounts"]=[x["scope_tag"] for x in p["primary"]["accounts"]]
+        _sign_package(p,keys)
+    elif which=="rows":
+        for row in _both(p):
+            row["dimensions"]["earn"]=[dict(ccy=f"C{i:03}",amount="1",usd="1") for i in range(e.MAX_ROWS+1)]
+        _sign_package(p,keys)
+    elif which=="projection":
+        # cashBal can legitimately differ from equity, but two reference
+        # projections must match even if their dimension data is identical.
+        p["reference"]["accounts"][0]["projection"]["spot"][0]["cashBal"]="899"
+        _sign_package(p,keys)
+    assert _verify(p,trust,monkeypatch)=="blocked"
+
+
+def test_old_dimension_protocol_is_rejected(evidence,monkeypatch):
+    p,trust,keys=evidence
+    ds=deepcopy(p["inventory"]["body"]["dimensions"])
+    data=[{"scope_tag":x["scope_tag"],"rows":x["dimensions"]["funding"]} for x in p["primary"]["accounts"]]
+    ds["funding"]["evidence_hash"]=_digest({"dimension":"funding","valuation_ms":T,"accounts":data})
+    _edit(p,keys,"inventory",dimensions=ds)
+    _edit(p,keys,"certificate",evidence_hash=_digest({k:p[k] for k in ("mode","inventory","reconciliation","truth","quote_batch")}))
+    assert _verify(p,trust,monkeypatch)=="blocked"
+
+
+def test_live_journal_gate_and_trusted_clock(journal,monkeypatch):
+    store,_,_,_,p,trust,keys=journal
+    params=dict(scope_tag=p["mode"]["scope_tag"],origin="okx",trust=trust)
+    gen=j.initial_checkpoint(**params)
+    directory=store.directory
+    monkeypatch.delenv(e.LIVE_GATE,raising=False)
+    with pytest.raises(ValueError): j.EvidenceJournal(directory,**params,expected_checkpoint=gen,allow_local=True,allow_live=True,create=True)
+    monkeypatch.setenv(e.LIVE_GATE,"1")
+    with pytest.raises(ValueError): j.EvidenceJournal(directory,**params,expected_checkpoint=gen,allow_local=True,create=True)
+    with pytest.raises(ValueError): j.EvidenceJournal(directory,**params,expected_checkpoint=gen,allow_local=True,allow_live=True,create=True,clock=lambda:T)
+    # A separate fixture-only directory exercises live-shaped gate + default
+    # host clock deterministically; patch the clock source, never use network.
+    live=directory.parent/"live-private";live.mkdir(mode=0o700)
+    cfg=live/q.CONFIG_NAME;cfg.write_text("{}",encoding="utf-8");cfg.chmod(0o600)
+    now=[T+200]
+    monkeypatch.setattr(j.time,"time_ns",lambda:now[0]*1_000_000)
+    p["mode"]["origin"]="okx"
+    for k in ("primary","reference","roster"): p[k]["origin"]="okx"
+    p["quote_batch"]["origin"]="public_trade"
+    for row in p["quote_batch"]["quotes"]: row["origin"]="public_trade"
+    _sign_package(p,keys)
+    _edit(p,keys,"revocations",available_ms=T+200)
+    s=j.EvidenceJournal(live,**params,expected_checkpoint=gen,allow_local=True,allow_live=True,create=True)
+    anchor=s.record_revocations(p["revocations"],expected_checkpoint=gen)["checkpoint"]
+    anchor=s.record_candidate(p,expected_checkpoint=anchor)["checkpoint"]
+    now[0]=T+499
+    assert s.audit(expected_checkpoint=anchor)["current_candidates"]==1
+    now[0]=T+500
+    assert s.audit(expected_checkpoint=anchor)["current_candidates"]==0
+    monkeypatch.delenv(e.LIVE_GATE)
+    with pytest.raises(ValueError): s.audit(expected_checkpoint=anchor)
+
+
+def test_millisecond_revocation_and_candidate_expiry(journal):
+    s,gen,open_store,now,p,trust,keys=journal
+    _edit(p,keys,"revocations",available_ms=T+200,expires_ms=T+900)
+    _edit(p,keys,"certificate",expires_ms=T+500)
+    now[0]=T+199
+    with pytest.raises(ValueError): s.record_revocations(p["revocations"],expected_checkpoint=gen)
+    now[0]=T+200
+    anchor=s.record_revocations(p["revocations"],expected_checkpoint=gen)["checkpoint"]
+    now[0]=T+500
+    with pytest.raises(ValueError): s.record_candidate(p,expected_checkpoint=anchor)
+    # Previous rejected write leaves watermark/checkpoint unchanged.
+    now[0]=T+499
+    anchor=s.record_candidate(p,expected_checkpoint=anchor)["checkpoint"]
+    assert open_store(anchor).audit(expected_checkpoint=anchor)["current_candidates"]==1
+    now[0]=T+498
+    with pytest.raises(ValueError): s.audit(expected_checkpoint=anchor)
+    now[0]=T+500
+    assert s.audit(expected_checkpoint=anchor)["current_candidates"]==0
+    now[0]=T+900
+    with pytest.raises(ValueError): s.record_revocations(p["revocations"],expected_checkpoint=anchor)
+    assert not s.audit(expected_checkpoint=anchor)["revocations_current"]
+
+
+def test_revocation_refresh_extends_current_candidate_not_certificate(journal):
+    s,gen,open_store,now,p,trust,keys=journal
+    _edit(p,keys,"certificate",expires_ms=T+r.MAX_CERT_AGE)
+    _edit(p,keys,"revocations",expires_ms=T+r.MAX_REVOCATION_AGE)
+    anchor=s.record_revocations(p["revocations"],expected_checkpoint=gen)["checkpoint"]
+    anchor=s.record_candidate(p,expected_checkpoint=anchor)["checkpoint"]
+    now[0]=T+r.MAX_REVOCATION_AGE
+    assert not s.audit(expected_checkpoint=anchor)["revocations_current"]
+    _edit(p,keys,"revocations",sequence=1,available_ms=now[0],expires_ms=now[0]+r.MAX_REVOCATION_AGE)
+    anchor=s.record_revocations(p["revocations"],expected_checkpoint=anchor)["checkpoint"]
+    assert open_store(anchor).audit(expected_checkpoint=anchor)["current_candidates"]==1
+    now[0]=T+r.MAX_CERT_AGE-1
+    _edit(p,keys,"revocations",sequence=2,available_ms=now[0],expires_ms=now[0]+r.MAX_REVOCATION_AGE)
+    anchor=s.record_revocations(p["revocations"],expected_checkpoint=anchor)["checkpoint"]
+    now[0]+=1
+    assert s.audit(expected_checkpoint=anchor)["current_candidates"]==0
+
+
+def test_event_capacity_fail_closed(journal):
+    s,gen,open_store,now,p,trust,keys=journal
+    assert j.MAX_EVENTS==128
+    anchor=gen
+    for n in range(j.MAX_EVENTS):
+        _edit(p,keys,"revocations",sequence=n)
+        anchor=s.record_revocations(p["revocations"],expected_checkpoint=anchor)["checkpoint"]
+    before=s.path.read_bytes()
+    _edit(p,keys,"revocations",sequence=j.MAX_EVENTS)
+    with pytest.raises(ValueError): s.record_revocations(p["revocations"],expected_checkpoint=anchor)
+    assert s.path.read_bytes()==before
+    assert open_store(anchor).audit(expected_checkpoint=anchor)["records"]==j.MAX_EVENTS
+
+
+def test_byte_capacity_inclusive_boundary(journal,monkeypatch):
+    s,gen,open_store,now,p,trust,keys=journal
+    assert j.MAX_BYTES==8_000_000
+    # Use exact serialized event size as a reduced budget to test the same
+    # comparison without filling megabytes in every platform's CI.
+    limit=len(canonical(dict(kind="revocation",at=T,value=p["revocations"])))
+    monkeypatch.setattr(j,"MAX_BYTES",limit)
+    anchor=s.record_revocations(p["revocations"],expected_checkpoint=gen)["checkpoint"]
+    before=s.path.read_bytes()
+    _edit(p,keys,"revocations",sequence=1)
+    with pytest.raises(ValueError): s.record_revocations(p["revocations"],expected_checkpoint=anchor)
+    assert s.path.read_bytes()==before
+    assert open_store(anchor).audit(expected_checkpoint=anchor)["records"]==1
+
+
+def test_market_mark_bound_to_independent_statement(evidence,monkeypatch):
+    p,trust,keys=evidence
+    _stable(p,"USDT","mixed")
+    p["reference"]["accounts"][0]["dimensions"]["funding"][0]["market_usd"]="1000.26"
+    _sign_package(p,keys)
+    assert _verify(p,trust,monkeypatch)=="blocked"
+
+
+def test_old_seconds_journal_not_reinterpreted(journal):
+    s,gen,open_store,now,p,trust,keys=journal
+    anchor=s.record_revocations(p["revocations"],expected_checkpoint=gen)["checkpoint"]
+    with closing(sqlite3.connect(s.path)) as db, db:
+        db.execute("UPDATE meta SET version='2.5d2.0',last_clock=?",(T//1000,))
+    with pytest.raises(ValueError): open_store(anchor)

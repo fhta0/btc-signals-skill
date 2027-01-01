@@ -8,6 +8,7 @@ from contextlib import closing, contextmanager
 from copy import deepcopy
 import json
 import sqlite3
+import time
 
 from . import scheduler as q, readiness as r, account_readonly as a
 from .account_validation import _shape, _hash
@@ -62,7 +63,13 @@ class EvidenceJournal(q.Scheduler):
         self._open_checkpoint=_hash(expected_checkpoint)
         if create and self._open_checkpoint!=self._pin: a.reject()
         self._allow_local=allow_local; self._allow_live=allow_live
-        super().__init__(directory,create=create,clock=clock)
+        # This journal has a distinct versioned millisecond storage contract.
+        # Scheduler's queue methods remain disabled; only its file/transaction
+        # machinery is reused. Never truncate timestamp precision to seconds.
+        super().__init__(directory,create=create,clock=clock if clock is not None else lambda:time.time_ns()//1_000_000)
+
+    def _now(self):
+        return a.ms(self._clock())
 
     def _guard(self):
         consent(self._allow_local,self._origin,self._allow_live)
@@ -86,7 +93,7 @@ class EvidenceJournal(q.Scheduler):
     def _advance(self,event,now,latest,records):
         _shape(event,"kind at value")
         if type(event["at"]) is not int or not 0<=event["at"]<=now: a.reject()
-        at=a.ms(event["at"]*1000); value=event["value"]
+        at=a.ms(event["at"]); value=event["value"]
         if event["kind"]=="revocation":
             v=self._revocation(value,at)
             if latest is not None:
@@ -158,7 +165,7 @@ class EvidenceJournal(q.Scheduler):
                 tail,latest,records,count,size=result
                 if tail!=expected_checkpoint: a.reject()
                 if kind=="revocation" and latest==value:
-                    self._revocation(value,a.ms(now*1000))
+                    self._revocation(value,a.ms(now))
                     return {"checkpoint":tail,"status":"unchanged","real_nav_authorized":False}
                 if count>=MAX_EVENTS: a.reject()
                 event={"kind":kind,"at":now,"value":value}
@@ -187,12 +194,12 @@ class EvidenceJournal(q.Scheduler):
             current=False;active=0
             if latest is not None:
                 try:
-                    v=self._revocation(latest,a.ms(now*1000))
+                    v=self._revocation(latest,a.ms(now))
                     current=True
                     for serial,p in records.items():
                         if serial in v["revoked_serials"]: continue
                         args={k:p[k] for k in ("mode","inventory","reconciliation","truth","certificate","quote_batch","cutoff_ms")}
-                        if r.evaluate_readiness(**args,revocations=latest,trust=self._trust,now_ms=now*1000)["status"] in ("fixture_candidate","signed_candidate_only"):
+                        if r.evaluate_readiness(**args,revocations=latest,trust=self._trust,now_ms=now)["status"] in ("fixture_candidate","signed_candidate_only"):
                             active+=1
                 except (ValueError,TypeError,KeyError,ArithmeticError,AttributeError,RecursionError):
                     current=False;active=0

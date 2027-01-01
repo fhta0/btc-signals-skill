@@ -341,6 +341,9 @@ Explicitly gated local comparison of normalized master/subaccount inventories,
 gross assets, liabilities, collateral, settlement and cash-flow evidence
 against separately signed reference statements and an independent roster.
 Private bounded append-only journal replays signed evidence and monotonic
-revocations under an externally retained checkpoint. No new private network
+revocations under an externally retained checkpoint. V2.5d-2.1 separates
+stablecoin book and market values, enforces canonical decimals and master
+position mode, and stores journal time in milliseconds; prior seconds journals
+are rejected. No new private network
 calls, no live certification, no production reconciliation relaxation.
 See [V2.5d-2 design](docs/v2.5d2-evidence-validation.md).
