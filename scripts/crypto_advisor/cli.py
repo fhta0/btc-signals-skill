@@ -16,7 +16,29 @@ def main(argv=None):
     mode.add_argument("--scheduler-demo", action="store_true", help="Offline temporary V2.5a queue demo")
     mode.add_argument("--scheduler-init", metavar="PRIVATE_DIR", help="Explicitly initialize private offline queue")
     mode.add_argument("--scheduler-tick", metavar="PRIVATE_DIR", help="Execute one offline scheduler tick")
+    mode.add_argument("--persistent-research-demo", action="store_true", help="Offline synthetic V2.5b history")
+    mode.add_argument("--persistent-research-init", metavar="PRIVATE_DIR", help="Initialize a separate offline research store")
+    mode.add_argument("--persistent-research-tick", metavar="PRIVATE_DIR", help="Run one offline research tick")
+    mode.add_argument("--persistent-research-history", metavar="PRIVATE_DIR", help="Show bounded synthetic history")
     args = parser.parse_args(argv)
+    if (args.persistent_research_demo or args.persistent_research_init is not None
+            or args.persistent_research_tick is not None or args.persistent_research_history is not None):
+        try:
+            if args.persistent_research_demo:
+                from .persistent_demo import persistent_demo
+                output = persistent_demo()
+            else:
+                from .persistent_research import ResearchScheduler
+                if args.persistent_research_init is not None:
+                    output = ResearchScheduler(args.persistent_research_init, create=True).status()
+                elif args.persistent_research_tick is not None:
+                    output = ResearchScheduler(args.persistent_research_tick).run_once()
+                else:
+                    output = ResearchScheduler(args.persistent_research_history).history()
+            write_json(output)
+            return 0
+        except (ValueError, OSError, RuntimeError):
+            return report_error()
     if args.scheduler_demo or args.scheduler_init is not None or args.scheduler_tick is not None:
         try:
             if args.scheduler_demo:
