@@ -130,3 +130,40 @@ Accepted three non-blocking test enhancements, unchanged in the reviewed merge:
   document UTF-8 without BOM and development queue version isolation.
 - [x] Add six requested regression groups, standalone checkout CI and flat
   wheel runtime probe; original offline fixture-only policy unchanged.
+
+## PR #8 second review (merged c097aac, reviewed 91ccd7a)
+
+- [x] Resolve both flat wheel probe paths to exercise protection rather than
+  an incidental temp-directory link rejection.
+- [x] Normalize direct Scheduler initialization/runtime OSError to path-free
+  exceptions (preserve FileExistsError type); recheck resolved ancestor Git
+  markers including alias paths. Operator ACL and real Windows SUBST environment
+  remain deployment checks; regression simulates resolved alias and real
+  Windows namespace/Junction coverage remains in V2.5a tests.
+
+## V2.5b offline research follow-up gates
+
+- [ ] Benchmark full bounded replay/lease headroom and provide independent
+  checkpoint/backup/restore and explicit archive scope transition before
+  reaching journal capacity; no automatic reset of cashflow-adjusted NAV.
+- [ ] Separately authorize real read-only exchange client, valuation and bill
+  reconciliation (pagination, external vs internal scope and boundary timing),
+  independent receipt/timestamp, and data privacy. Synthetic coverage is not
+  proof of actual external flow completeness.
+- [ ] No true account/model/email/transaction action from this offline
+  supervisor. Future real model budget/circuit and private notification outbox
+  must be separately reviewed and authorized.
+
+## PR #9 first review remediation
+
+- [x] Reuse transaction-local semantic replay; combine admission/claim, avoid
+  clean idle writes, restrict research lease to 30–120s. Test 743-row ledger
+  with real monotonic elapsed time at the minimum lease.
+- [x] Existing-store open/history/status read-only at committed watermark;
+  no audit clock advancement or maintenance, including owner-read-only backup.
+- [x] Persist structurally valid nonpositive equity as permanent chain break;
+  no divide-by-zero, no re-anchor, exact single rounding.
+- [x] Treat deterministic record/capacity overflow as terminal failure.
+- [x] Add five regression groups and flat installation research CLI checks.
+- [ ] Production host throughput, clock/lease headroom under load, and
+  independent archival/checkpoint verification remain deployment gates.

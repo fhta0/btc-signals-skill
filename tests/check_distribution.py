@@ -28,6 +28,7 @@ MODULES = {
     "crypto_advisor/forward.py", "crypto_advisor/forward_market.py", "crypto_advisor/forward_account.py",
     "crypto_advisor/forward_demo.py",
     "crypto_advisor/scheduler.py", "crypto_advisor/scheduler_demo.py",
+    "crypto_advisor/portfolio_fixture.py", "crypto_advisor/persistent_research.py", "crypto_advisor/persistent_demo.py",
     "advisor/__init__.py", "advisor/account.py", "advisor/client.py", "advisor/config.py",
     "advisor/demo.py", "advisor/errors.py", "advisor/history.py", "advisor/market.py",
     "advisor/notifications.py", "advisor/public_cli.py", "advisor/risk.py", "advisor/snapshot.py",
@@ -114,6 +115,7 @@ with redirect_stdout(io.StringIO()):
     assert main(["--evaluation-demo"]) == 0
     assert main(["--shadow-demo"]) == 0
     assert main(["--scheduler-demo"]) == 0
+    assert main(["--persistent-research-demo"]) == 0
 assert "advisor.client" not in sys.modules and "httpx" not in sys.modules and "advisor.market" not in sys.modules
 with redirect_stdout(io.StringIO()):
     assert main(["--forward-demo"]) == 0
@@ -148,13 +150,16 @@ from crypto_advisor import scheduler
 from crypto_advisor.cli import main
 assert Path(scheduler.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve())
 assert main(["--scheduler-demo"]) == 0
-inside = Path(sys.argv[1]) / "private"
+inside = Path(sys.argv[1]).resolve() / "private"
 inside.mkdir(mode=0o700)
 config = inside / scheduler.CONFIG_NAME
 config.write_text("{}", encoding="utf-8")
 config.chmod(0o600)
 assert main(["--scheduler-init", str(inside)]) == 2
 assert not (inside / scheduler.DB_NAME).exists()
+from crypto_advisor import persistent_research
+assert main(["--persistent-research-init", str(inside)]) == 2
+assert not (inside / persistent_research.DB_NAME).exists()
 outside = Path(sys.argv[2]).resolve() / "private"
 outside.mkdir(mode=0o700)
 config = outside / scheduler.CONFIG_NAME
@@ -162,6 +167,9 @@ config.write_text("{}", encoding="utf-8")
 config.chmod(0o600)
 assert main(["--scheduler-init", str(outside)]) == 0
 assert main(["--scheduler-tick", str(outside)]) == 0
+assert main(["--persistent-research-init", str(outside)]) == 0
+assert main(["--persistent-research-tick", str(outside)]) == 0
+assert main(["--persistent-research-history", str(outside)]) == 0
 """
     run([python, "-I", "-c", flat_probe, flat, outside], outside)
     print("Isolated installed wheel: both entrypoints match legacy demo byte-for-byte; "

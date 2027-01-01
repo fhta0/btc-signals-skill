@@ -100,12 +100,7 @@ def _protected_roots():
     return tuple(root for root in dict.fromkeys(candidates) if root != root.parent)
 
 
-def _directory(value):
-    path = Path(value)
-    if not path.is_absolute() or ".." in path.parts:
-        raise ValueError("Explicit absolute private directory required")
-    if os.name == "nt":
-        _windows_drive(path)  # reject namespaces before touching the filesystem
+def _check_ancestors(path):
     for parent in (path, *path.parents):
         _plain(parent, True)
         try:
@@ -114,9 +109,20 @@ def _directory(value):
             pass
         else:
             raise ValueError("Private directory must be outside Git checkout")
+
+
+def _directory(value):
+    path = Path(value)
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError("Explicit absolute private directory required")
+    if os.name == "nt":
+        _windows_drive(path)  # reject namespaces before touching the filesystem
+    _check_ancestors(path)
     resolved = path.resolve(strict=True)
     if os.name == "nt":
         _windows_drive(resolved)
+    # SUBST or other aliases can resolve below a different checkout root.
+    _check_ancestors(resolved)
     if any(resolved.is_relative_to(root) for root in _protected_roots()):
         raise ValueError("Private directory must be outside source tree or installation")
     _private(path, True)
@@ -182,15 +188,31 @@ class Claim:
 
 class Scheduler:
     """Fixed task queue. Default clock is host UTC; injected clocks are fixture-only."""
+    _db_name = DB_NAME
+    _version = VERSION
+    _task = _TASK
+    _schema = _SCHEMA
+    _expected = _EXPECTED
+
     def __init__(self, directory, *, create=False, clock=None):
+        # Public Python entry point must not expose native OSError.filename.
+        try:
+            self._initialize(directory, create=create, clock=clock)
+        except FileExistsError:
+            raise FileExistsError(_ERROR) from None
+        except OSError:
+            raise ValueError(_ERROR) from None
+
+    def _initialize(self, directory, *, create, clock):
         if type(create) is not bool or (clock is not None and not callable(clock)):
             raise ValueError(_ERROR)
         self.directory = _directory(directory)
         self._dir_identity = _private(self.directory, True)
         self.config = load_config(self.directory)
+        self._validate_config()
         self._config_json = json.dumps(asdict(self.config), sort_keys=True, separators=(",", ":"))
         self._clock = clock if clock is not None else lambda: int(time.time())
-        self.path = self.directory / DB_NAME
+        self.path = self.directory / self._db_name
         if create:
             # Windows O_EXCL alone can follow a dangling file symlink; explicitly
             # reject every existing directory entry (including reparse points).
@@ -219,9 +241,10 @@ class Scheduler:
                 os.close(fd)
             try:
                 with self._tx(initialize=True) as (db, now):
-                    for sql in _SCHEMA:
+                    for sql in self._schema:
                         db.execute(sql)
-                    db.execute("INSERT INTO meta VALUES (1,?,?,?)", (VERSION, self._config_json, now))
+                    db.execute("INSERT INTO meta VALUES (1,?,?,?)", (self._version, self._config_json, now))
+                    self._initialize_extra(db)
             except BaseException:
                 try:
                     if os.path.samestat(self._identity, _private(self.path)):
@@ -231,8 +254,17 @@ class Scheduler:
                 raise
         else:
             self._identity = _private(self.path)
-            with self._tx():
-                pass
+            self._open_existing()
+
+    def _validate_config(self):
+        """Optional stricter bounds for versioned extensions."""
+
+    def _open_existing(self):
+        with self._tx():
+            pass
+
+    def _initialize_extra(self, db):
+        """Versioned internal extension point; no caller-supplied task or IO."""
 
     def _paths(self):
         if not os.path.samestat(self._dir_identity, _private(_directory(self.directory), True)):
@@ -257,9 +289,9 @@ class Scheduler:
         return now
 
     @contextmanager
-    def _tx(self, initialize=False):
-        self._paths()
+    def _tx(self, initialize=False, *, include_validation=False):
         try:
+            self._paths()
             with closing(sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=10)) as db:
                 db.execute("PRAGMA trusted_schema=OFF")
                 db.execute("PRAGMA foreign_keys=ON")
@@ -273,24 +305,25 @@ class Scheduler:
                 try:
                     self._paths()
                     now = self._now()  # capture after obtaining write lock
+                    validation = None
                     if not initialize:
-                        self._validate(db, now)
+                        validation = self._validate(db, now)
                         db.execute("UPDATE meta SET last_clock=? WHERE id=1", (now,))
-                    yield db, now
+                    yield (db, now, validation) if include_validation else (db, now)
                     self._paths()
                     db.commit()
                 except BaseException:
                     db.rollback()
                     raise
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError):
             raise ValueError(_ERROR) from None
 
     def _validate(self, db, now):
-        schema = db.execute("SELECT name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' LIMIT 4").fetchall()
-        if len(schema) != 3 or dict(schema) != _EXPECTED:
+        schema = db.execute("SELECT name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' LIMIT ?", (len(self._expected) + 1,)).fetchall()
+        if len(schema) != len(self._expected) or dict(schema) != self._expected:
             raise ValueError(_ERROR)
         meta = db.execute("SELECT id,version,config,last_clock FROM meta LIMIT 2").fetchall()
-        if len(meta) != 1 or meta[0][:3] != (1, VERSION, self._config_json) or not 0 <= meta[0][3] <= now:
+        if len(meta) != 1 or meta[0][:3] != (1, self._version, self._config_json) or not 0 <= meta[0][3] <= now:
             raise ValueError("Scheduler scope, configuration or clock mismatch")
         if (db.execute("SELECT count(*) FROM jobs").fetchone()[0] > _MAX_ROWS or
                 db.execute("SELECT count(*) FROM events").fetchone()[0] > _MAX_ROWS * 16 or
@@ -343,16 +376,19 @@ class Scheduler:
     def claim(self):
         with self._tx() as (db, now):
             self._maintain(db, now)
-            row = db.execute("SELECT slot,attempts FROM jobs WHERE status='queued' AND ready<=? ORDER BY slot LIMIT 1", (now,)).fetchone()
-            if row is None:
-                return None
-            slot, previous = row
-            attempt = previous + 1
-            token = secrets.token_hex(16)
-            db.execute("UPDATE jobs SET status='running',attempts=?,lease=?,token=? WHERE slot=?",
-                       (attempt, min(now + self.config.lease_seconds, slot + WINDOW), token, slot))
-            self._event(db, slot, now, attempt, "claimed")
-            return Claim(slot, attempt, token)
+            return self._claim_ready(db, now)
+
+    def _claim_ready(self, db, now):
+        row = db.execute("SELECT slot,attempts FROM jobs WHERE status='queued' AND ready<=? ORDER BY slot LIMIT 1", (now,)).fetchone()
+        if row is None:
+            return None
+        slot, previous = row
+        attempt = previous + 1
+        token = secrets.token_hex(16)
+        db.execute("UPDATE jobs SET status='running',attempts=?,lease=?,token=? WHERE slot=?",
+                   (attempt, min(now + self.config.lease_seconds, slot + WINDOW), token, slot))
+        self._event(db, slot, now, attempt, "claimed")
+        return Claim(slot, attempt, token)
 
     def complete(self, claim, *, succeeded):
         """Fence stale workers; a success means only the fixed local fixture passed."""
@@ -374,7 +410,7 @@ class Scheduler:
         with self._tx() as (db, now):
             self._maintain(db, now)
             counts = dict(db.execute("SELECT status,count(*) FROM jobs GROUP BY status"))
-            return {"version": VERSION, "task": _TASK, "mode": "offline_fixture",
+            return {"version": self._version, "task": self._task, "mode": "offline_fixture",
                     "jobs": {k: counts.get(k, 0) for k in ("queued", "running", "succeeded", "failed", "expired")},
                     "events": db.execute("SELECT count(*) FROM events").fetchone()[0]}
 
