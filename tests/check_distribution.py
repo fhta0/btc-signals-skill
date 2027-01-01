@@ -135,6 +135,35 @@ else:
 assert not db.exists()
 """
     run([python, "-I", "-c", probe], outside)
+    # A --target-style directory must not infer the whole drive/root as the
+    # private protection root. Import the actual wheel from a flat target.
+    flat = workspace / "flat-install"
+    with zipfile.ZipFile(wheel) as z:
+        z.extractall(flat)
+    flat_probe = """
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from crypto_advisor import scheduler
+from crypto_advisor.cli import main
+assert Path(scheduler.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve())
+assert main(["--scheduler-demo"]) == 0
+inside = Path(sys.argv[1]) / "private"
+inside.mkdir(mode=0o700)
+config = inside / scheduler.CONFIG_NAME
+config.write_text("{}", encoding="utf-8")
+config.chmod(0o600)
+assert main(["--scheduler-init", str(inside)]) == 2
+assert not (inside / scheduler.DB_NAME).exists()
+outside = Path(sys.argv[2]).resolve() / "private"
+outside.mkdir(mode=0o700)
+config = outside / scheduler.CONFIG_NAME
+config.write_text("{}", encoding="utf-8")
+config.chmod(0o600)
+assert main(["--scheduler-init", str(outside)]) == 0
+assert main(["--scheduler-tick", str(outside)]) == 0
+"""
+    run([python, "-I", "-c", flat_probe, flat, outside], outside)
     print("Isolated installed wheel: both entrypoints match legacy demo byte-for-byte; "
           "import and privacy checks passed.", flush=True)
 

@@ -10,9 +10,10 @@ from pathlib import Path
 import secrets
 import sqlite3
 import stat
+import sys
 import time
 
-VERSION = "2.5a.0"
+VERSION = "2.5a.1"
 HOUR = 3600
 WINDOW = 300
 MAX_TIME = 253402300799  # last representable UTC second (year 9999)
@@ -65,19 +66,61 @@ def _private(path, directory=False):
     return info
 
 
+def _windows_drive(path):
+    """Only a normal DOS drive on a fixed local volume; no device or UNC paths."""
+    drive = path.drive
+    if (len(drive) != 2 or drive[0] not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+            or drive[1] != ":" or path.root != "\\"):
+        raise ValueError("Standard local Windows drive required")
+    # Alternate data streams, ambiguous trailing characters and DOS device names
+    # are not valid private path components.
+    if any(":" in part or part.endswith((" ", ".")) or Path(part).is_reserved()
+           for part in path.parts[1:]):
+        raise ValueError("Standard local Windows drive required")
+    import ctypes
+    get_drive_type = ctypes.windll.kernel32.GetDriveTypeW
+    get_drive_type.argtypes = [ctypes.c_wchar_p]
+    get_drive_type.restype = ctypes.c_uint
+    if get_drive_type(path.anchor) != 3:  # DRIVE_FIXED, not mapped network drives
+        raise ValueError("Fixed local Windows volume required")
+
+
+def _protected_roots():
+    """Source checkout/archive, installed package root, or flat --target layout."""
+    module = Path(__file__).resolve()
+    package = module.parent
+    container = package.parent
+    if package.name == "crypto_advisor" and container.name == "scripts":
+        candidates = (container.parent, package)
+    elif container.name in ("site-packages", "dist-packages"):
+        candidates = (container, Path(sys.prefix).resolve(), package)
+    else:
+        candidates = (container, package)
+    # A shallow/flat install must never protect an entire filesystem/drive.
+    return tuple(root for root in dict.fromkeys(candidates) if root != root.parent)
+
+
 def _directory(value):
     path = Path(value)
     if not path.is_absolute() or ".." in path.parts:
         raise ValueError("Explicit absolute private directory required")
+    if os.name == "nt":
+        _windows_drive(path)  # reject namespaces before touching the filesystem
     for parent in (path, *path.parents):
         _plain(parent, True)
-        if (parent / ".git").exists() or (parent / ".git").is_symlink():
+        try:
+            (parent / ".git").lstat()
+        except FileNotFoundError:
+            pass
+        else:
             raise ValueError("Private directory must be outside Git checkout")
-    root = Path(__file__).resolve().parents[2]
-    if path.resolve().is_relative_to(root):
-        raise ValueError("Private directory must be outside source tree")
+    resolved = path.resolve(strict=True)
+    if os.name == "nt":
+        _windows_drive(resolved)
+    if any(resolved.is_relative_to(root) for root in _protected_roots()):
+        raise ValueError("Private directory must be outside source tree or installation")
     _private(path, True)
-    return path
+    return resolved
 
 
 def _unique_pairs(pairs):
@@ -91,9 +134,9 @@ def _unique_pairs(pairs):
 
 def load_config(directory):
     """Read only the fixed local config file; never consult environment secrets."""
-    path = _directory(directory) / CONFIG_NAME
-    expected = _private(path)
     try:
+        path = _directory(directory) / CONFIG_NAME
+        expected = _private(path)
         with path.open("rb") as stream:
             if not os.path.samestat(expected, os.fstat(stream.fileno())):
                 raise ValueError(_ERROR)
@@ -149,11 +192,27 @@ class Scheduler:
         self._clock = clock if clock is not None else lambda: int(time.time())
         self.path = self.directory / DB_NAME
         if create:
+            # Windows O_EXCL alone can follow a dangling file symlink; explicitly
+            # reject every existing directory entry (including reparse points).
+            self._now()
+            try:
+                _plain(self.path)
+            except FileNotFoundError:
+                pass
+            else:
+                raise FileExistsError(_ERROR)
             for suffix in ("-journal", "-wal", "-shm"):
                 sidecar = Path(str(self.path) + suffix)
-                if sidecar.exists() or sidecar.is_symlink():
+                try:
+                    sidecar.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
                     raise ValueError(_ERROR)
-            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            if not os.path.samestat(self._dir_identity, _private(_directory(self.directory), True)):
+                raise ValueError(_ERROR)
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(self.path, flags, 0o600)
             try:
                 self._identity = os.fstat(fd)
             finally:
@@ -183,16 +242,13 @@ class Scheduler:
             raise ValueError(_ERROR)
         for suffix in ("-journal", "-wal", "-shm"):
             sidecar = Path(str(self.path) + suffix)
-            if sidecar.exists() or sidecar.is_symlink():
-                if suffix != "-journal":
-                    raise ValueError(_ERROR)
-                try:
-                    info = _private(sidecar)
-                except FileNotFoundError:
-                    # Another committed writer may remove the rollback journal.
-                    continue
-                if info.st_size > _MAX_BYTES:
-                    raise ValueError(_ERROR)
+            try:
+                info = _private(sidecar)
+            except FileNotFoundError:
+                # Another committed writer may remove the rollback journal.
+                continue
+            if suffix != "-journal" or info.st_size > _MAX_BYTES:
+                raise ValueError(_ERROR)
 
     def _now(self):
         now = self._clock()
