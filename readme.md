@@ -363,6 +363,9 @@ provisioning, scheduler activation or production NAV authorization. See
 Windows/Linux offline installation from a reviewed wheel and trusted local
 wheelhouse, private configuration and no-network doctor, separately authorized
 single-hour read-only capture and independent signed evidence acceptance.
+Real pilot: independently pinned single master with no subaccounts, exact local
+receipt binding and continuous deployment shadow wrapper. Private staged wheelhouse
+and explicit Windows ACL acknowledgement; only USDT/USDC linear swaps supported.
 Additional nonstable market/book and simple perpetual mark gates are candidate
 checks only, not NAV certification. No automatic signing, paid model calls,
 email, scheduling activation or trading. Real independent evidence and baseline

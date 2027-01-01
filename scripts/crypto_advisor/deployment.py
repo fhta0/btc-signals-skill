@@ -5,6 +5,7 @@ Independent external sources and protected custody remain operator supplied.
 """
 import argparse
 from fractions import Fraction
+from functools import wraps
 import json
 import os
 import sqlite3
@@ -43,7 +44,21 @@ def _local(allow_local):
 
 
 def _directory(directory):
-    return q._directory(directory)
+    directory=q._directory(directory)
+    q._reject_state_files(directory)
+    return directory
+
+
+_FAILURES=(ValueError,TypeError,KeyError,OSError,ArithmeticError,AttributeError,RecursionError)
+
+
+def _redact(fn):
+    @wraps(fn)
+    def call(*args,**kwargs):
+        try: return fn(*args,**kwargs)
+        except _FAILURES: raise ValueError(a._ERROR) from None
+    return call
+
 
 
 def _read(directory,name,limit):
@@ -66,14 +81,14 @@ def _write(directory,name,value,limit):
     if len(raw)>limit: a.reject()
     identity=q._private(directory,True)
     path=directory/name;_absent(path)
-    if not os.path.samestat(identity,q._private(q._directory(directory),True)): a.reject()
+    if not os.path.samestat(identity,q._private(_directory(directory),True)): a.reject()
     fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,"O_NOFOLLOW",0),0o600)
     try:
         with os.fdopen(fd,"wb") as stream:
             info=os.fstat(stream.fileno())
             if not os.path.samestat(info,q._private(path)): a.reject()
             stream.write(raw);stream.flush();os.fsync(stream.fileno())
-            if not os.path.samestat(info,q._private(path)) or not os.path.samestat(identity,q._private(directory,True)): a.reject()
+            if not os.path.samestat(info,q._private(path)) or not os.path.samestat(identity,q._private(_directory(directory),True)): a.reject()
     except BaseException:
         # Remove only the specific file created by this call, never overwrite.
         try:
@@ -90,14 +105,25 @@ def _config(directory):
     return cfg
 
 
+@_redact
 def initialize(directory,*,allow_local=False):
     _local(allow_local);directory=_directory(directory)
     _write(directory,CONFIG,DEFAULT,8192)
     return _out("initialized",live_enabled=False)
 
 
+@_redact
 def doctor(directory,*,allow_local=False):
     _local(allow_local);directory=_directory(directory);cfg=_config(directory)
+    # Inspect existing private entries, including truncated JSON and dangling
+    # links. Doctor is not a signature/certification check.
+    for name,limit in ((TRUST,8192),(CAPTURE,s.MAX_FRAME),(FRAME,s.MAX_FRAME)):
+        try: (directory/name).lstat()
+        except FileNotFoundError: continue
+        value=_read(directory,name,limit)
+        if name==TRUST: _validate_trust(value)
+        elif name==CAPTURE: c.validate_capture(value)
+        else: _shape(value,"package captures previous references collection_reference configuration price_a price_b")
     # Never read credential values; presence is not permission verification.
     deps=True
     try:
@@ -110,11 +136,29 @@ def doctor(directory,*,allow_local=False):
                 windows_acl_manual_verification_required=os.name=="nt",read_only_permissions_verified=False)
 
 
+def _validate_trust(keys):
+    _shape(keys,"evidence_trust shadow_trust expected_scope_tag")
+    scope=_hash(keys["expected_scope_tag"])
+    # Verify key roles and disjointness without touching a signer or endpoint.
+    from . import readiness as r
+    evidence=keys["evidence_trust"]
+    if type(evidence) is not dict or set(evidence)!=set(r.LABELS): a.reject()
+    for value in evidence.values(): _hash(value)
+    if len(set(evidence.values()))!=len(evidence): a.reject()
+    s._trust(keys["shadow_trust"],evidence)
+    return scope
+
+
+def _is_windows():
+    return os.name=="nt"
+
+
 def _live(cfg,allow_live):
     if (allow_live is not True or os.environ.get(LIVE_GATE)!="1" or not cfg["allow_live_read"]
-            or (os.name=="nt" and not cfg["windows_acl_acknowledged"])): a.reject()
+            or (_is_windows() and not cfg["windows_acl_acknowledged"])): a.reject()
 
 
+@_redact
 def capture_hour(directory,*,previous_ms,allow_local=False,allow_live=False):
     """Single authorized account capture; writes exactly one private receipt.
     
@@ -128,6 +172,7 @@ def capture_hour(directory,*,previous_ms,allow_local=False,allow_live=False):
     if os.environ.get("OKX_ADVISOR_V25C_READONLY")!="1": a.reject()
     directory=_directory(directory);cfg=_config(directory);_live(cfg,allow_live)
     _absent(directory/CAPTURE)
+    scope=_validate_trust(_read(directory,TRUST,8192))
     lo=a.ms(previous_ms)
     raw=os.environ.get(KEY_NAME,"")
     _hash(raw)
@@ -135,10 +180,27 @@ def capture_hour(directory,*,previous_ms,allow_local=False,allow_live=False):
     key=bytes.fromhex(raw)
     receipt=c.collect_readonly(key=key,previous_ms=lo,allow_local=True,allow_live=True)
     if receipt["origin"]!="okx": a.reject()
-    c.validate_capture(receipt)
+    _master_receipt(receipt,scope)
     _write(directory,CAPTURE,receipt,s.MAX_FRAME)
     return _out("private_capture_written",bills_checked=len(receipt["capture"]["bills"]),
                 independently_validated=False)
+
+
+def _master_receipt(receipt,scope):
+    c.validate_capture(receipt)
+    if (receipt["origin"]!="okx" or receipt["scope_tag"]!=scope
+            or receipt["master_scope_tag"]!=scope or receipt["mode"]["account_role"]!="master"): a.reject()
+
+
+def _single_master(frame,scope):
+    p=frame["package"]
+    # Initial real pilot deliberately rejects any roster with subaccounts.
+    # No externally supplied substitute for an uncaptured local account.
+    if (p["mode"]["scope_tag"]!=scope or p["mode"]["account_role"]!="master"
+            or p["roster"]["accounts"]!=[scope]
+            or [x["scope_tag"] for x in p["primary"]["accounts"]]!=[scope]
+            or type(frame["captures"]) is not list or len(frame["captures"])!=1): a.reject()
+    _master_receipt(frame["captures"][0],scope)
 
 
 def _bands(frame):
@@ -173,7 +235,8 @@ def _market_values(frame):
             parts=p["instId"].split("-")
             if p["instType"]!="SWAP" or len(parts)!=3 or parts[2]!="SWAP": a.reject()
             base,quote=parts[:2]
-            if base==quote or p["ccy"] not in (base,quote): a.reject()
+            if base==quote or quote not in COINS or p["ccy"]!=quote: a.reject()
+            if a.exact(p["pos"])!=0: e._positive(p["notionalUsd"])
             blo,bhi=bands[base];qlo,qhi=bands[quote]
             mark=e._positive(p["markPx"])
             if not (blo/qhi)*(1-MARK_BAND)<=mark<=(bhi/qlo)*(1+MARK_BAND): a.reject()
@@ -188,7 +251,9 @@ def verify_hour(frame,*,evidence_trust,trust,at_ms,allow_local=False,allow_live=
     _local(allow_local)
     try:
         origin=frame["package"]["mode"]["origin"]
-        if origin=="okx" and (allow_live is not True or os.environ.get(LIVE_GATE)!="1"): a.reject()
+        if origin=="okx":
+            if allow_live is not True or os.environ.get(LIVE_GATE)!="1": a.reject()
+            _single_master(frame,frame["package"]["mode"]["scope_tag"])
         base=s.verify_hour(frame,evidence_trust=evidence_trust,trust=trust,at_ms=at_ms,
                            allow_local=True,allow_live=allow_live)
         if base["status"] not in ("fixture_hour_candidate","signed_hour_candidate_only"): a.reject()
@@ -198,29 +263,63 @@ def verify_hour(frame,*,evidence_trust,trust,at_ms,allow_local=False,allow_live=
     except (ValueError,KeyError,TypeError,ArithmeticError,AttributeError,RecursionError): return _out("blocked")
 
 
-def accept_hour(directory,*,allow_local=False,allow_live=False):
-    """Read a private frame and independently provisioned pinned public keys.
-
-    No caller-time injection in the CLI; no automatic signing or journal write.
-    """
-    _local(allow_local)
-    if allow_live is True and os.environ.get(LIVE_GATE)!="1": a.reject()
+def _load_hour(directory,allow_live):
     directory=_directory(directory);cfg=_config(directory)
     if allow_live: _live(cfg,allow_live)
-    keys=_read(directory,TRUST,8192);_shape(keys,"evidence_trust shadow_trust expected_scope_tag")
-    scope=_hash(keys["expected_scope_tag"])
+    keys=_read(directory,TRUST,8192);scope=_validate_trust(keys)
     frame=_read(directory,FRAME,s.MAX_FRAME)
     origin=frame["package"]["mode"]["origin"]
     if frame["package"]["mode"]["scope_tag"]!=scope: a.reject()
     if origin=="okx":
         _live(cfg,allow_live)
+        _single_master(frame,scope)
         saved=_read(directory,CAPTURE,s.MAX_FRAME)
-        if sum(x==saved for x in frame["captures"])!=1: a.reject()
-    result=verify_hour(frame,evidence_trust=keys["evidence_trust"],trust=keys["shadow_trust"],
-                       at_ms=time.time_ns()//1_000_000,allow_local=True,allow_live=allow_live)
-    # No amounts, scope ID, hashes, file paths or credential values on stdout.
-    result.pop("market_usd_intervals",None)
-    return result
+        _master_receipt(saved,scope)
+        if frame["captures"]!=[saved]: a.reject()
+    return directory,frame,keys
+
+
+def accept_hour(directory,*,allow_local=False,allow_live=False):
+    """Single-hour candidate only; does not prove revocation monotonicity."""
+    _local(allow_local)
+    if allow_live is True and os.environ.get(LIVE_GATE)!="1": a.reject()
+    try:
+        _,frame,keys=_load_hour(directory,allow_live)
+        result=verify_hour(frame,evidence_trust=keys["evidence_trust"],trust=keys["shadow_trust"],
+                           at_ms=time.time_ns()//1_000_000,allow_local=True,allow_live=allow_live)
+        result.pop("market_usd_intervals",None)
+        return result
+    except _FAILURES: return _out("blocked")
+
+
+def accept_deployment_shadow(journal,vault,*,directories,expected_checkpoint,allow_local=False,allow_live=False):
+    """Recheck every privately retained hour and then the existing journal/vault.
+    
+    The original journal uses recorded receipt times and current revocations.
+    Do not re-evaluate old signatures against the wall clock, or write state.
+    """
+    _local(allow_local)
+    if allow_live is True and os.environ.get(LIVE_GATE)!="1": a.reject()
+    try:
+        if type(directories) is not list or not 2<=len(directories)<=s.MAX_HOURS: a.reject()
+        if type(journal) is not s.j.EvidenceJournal or type(vault) is not s.CheckpointVault: a.reject()
+        paths=[journal.directory,vault.directory];frames=[];trust=None
+        for directory in directories:
+            path,frame,keys=_load_hour(directory,allow_live)
+            if any(path.is_relative_to(x) or x.is_relative_to(path) for x in paths): a.reject()
+            paths.append(path)
+            if (keys["expected_scope_tag"]!=journal._scope or keys["evidence_trust"]!=journal._trust
+                    or frame["package"]["mode"]["origin"]!=journal._origin): a.reject()
+            if trust is None: trust=keys["shadow_trust"]
+            elif trust!=keys["shadow_trust"]: a.reject()
+            frames.append(frame)
+        result=s.accept_shadow(journal,vault,frames=frames,expected_checkpoint=expected_checkpoint,
+                               trust=trust,allow_local=True,allow_live=allow_live)
+        if result["status"] not in ("fixture_shadow_candidate","signed_shadow_candidate_only"): a.reject()
+        for frame in frames: _market_values(frame)
+        return _out("fixture_deployment_shadow_candidate" if journal._origin=="fixture" else "signed_deployment_shadow_candidate_only",
+                    hours_checked=result["hours_checked"])
+    except _FAILURES: return _out("blocked")
 
 
 def main(argv=None):

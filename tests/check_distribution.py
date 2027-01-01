@@ -97,7 +97,7 @@ def check(source, workspace):
     # No editable install, inherited site-packages or source-relative working directory.
     # Prepare public dependency wheels, then exercise the real offline installer.
     wheelhouse = workspace / "wheelhouse"
-    wheelhouse.mkdir()
+    wheelhouse.mkdir(mode=0o700)
     subprocess.run([sys.executable, "-m", "pip", "download", "--only-binary=:all:",
                     "--dest", str(wheelhouse), str(wheel)], check=True)
     local_wheel = wheelhouse / wheel.name
@@ -107,7 +107,16 @@ def check(source, workspace):
     args = [sys.executable, "-I", ROOT / "deploy/install.py", "--root", private_root,
             "--wheel", local_wheel, "--wheelhouse", wheelhouse, "--sha256",
             hashlib.sha256(local_wheel.read_bytes()).hexdigest()]
+    if sys.platform == "win32":
+        args.append("--windows-acl-acknowledged")
+        wrapper=["powershell","-NoProfile","-ExecutionPolicy","Bypass","-File",
+                 ROOT/"deploy/install.ps1","-Root",private_root,"-Wheel",local_wheel,
+                 "-Wheelhouse",wheelhouse,"-Sha256",hashlib.sha256(local_wheel.read_bytes()).hexdigest().upper(),
+                 "-WindowsAclAcknowledged"]
+    else:
+        wrapper=["sh",ROOT/"deploy/install.sh",*args[3:]]
     assert run(args, workspace).strip() == b"preflight_ok"
+    assert run(wrapper, workspace).strip() == b"preflight_ok"
     assert run([*args, "--apply"], workspace).strip() == b"installed_offline"
     installed = private_root / "runtime"
     scripts = installed / ("Scripts" if sys.platform == "win32" else "bin")
