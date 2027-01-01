@@ -304,3 +304,13 @@ cashflow reconciliation and fixture NAV/risk checks; default live access
 is refused before credentials or transport are opened. Real NAV remains
 unknown pending actual exchange finality and valuation boundary verification.
 See [design and limitations](docs/v2.5c1-account-reconciliation.md).
+
+### V2.5c-2 personal research (local-only, offline verified)
+
+Private archive research and calibration diagnostics are separate Python APIs,
+not public CLI. Explicit local archive consent, fixed independent public
+market universe, coarse local account/risk/strategy/challenge report; public
+model stages reuse existing adapter and persistent budget only with separate
+authorization (zero paid calls by default). No private data in model prompts,
+no certified live NAV or relaxed cashflow proof. Fixture single/team evaluation
+measures safety/coverage only. See [V2.5c-2 design](docs/v2.5c2-personal-research.md).

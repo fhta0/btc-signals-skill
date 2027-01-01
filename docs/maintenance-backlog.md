@@ -203,3 +203,40 @@ Accepted three non-blocking test enhancements, unchanged in the reviewed merge:
   valuation disagreement and cross-ledger transfer timestamp offsets; assess
   bounded absolute/relative equity tolerance and uniquely matched transfer legs.
   Current cent tolerance and exact pairing unchanged; no live NAV attestation.
+
+## PR #10 second review (merged 5124a79; reviewed 1de9444)
+
+- [x] Capture clock sampled after read snapshot; reject window/clock rollback
+  before dedup or network. Deterministic concurrent watermark and window tests.
+- [x] Reject 2.5c1.0 old ledger read/create, byte-for-byte unchanged.
+- [x] LIMIT=2 multirow/page sequence replay and cross-page timestamp inversion.
+- [x] Concurrent same-hour committed record returns idempotently without request.
+
+## V2.5c-2 local personal research and calibration diagnostics
+
+- [x] Independent predeclared public market ledger and fail-closed private
+  archive read gate; coarse local-only account projection, strategy/risk/challenge
+  and synthesis; existing public model adapter and budget gate, no private prompt.
+- [x] Paired fixture evaluation, valuation discrepancy bins and uniquely matched
+  transfer candidate window diagnostics (no rule relaxation).
+- [ ] Separately authorized genuine samples, independent labels and held-out
+  calibration/validation approval, verified real account NAV, out-of-sample
+  economic efficacy, production private scheduler/timer/backup and email consent.
+
+## PR #11 first review remediation
+
+- [x] L-1: separate completed model semantic disagreement from execution/
+  validation failure; hard wait_for_data and abstain in both single/team.
+- [x] L-2: non-USD positive trading equity over max(scoped cross-checked
+  equity, all positive trading equity), no USD-cash or tiny-subaccount
+  false concentration; unknown if equity not verified/current/positive.
+- [x] N-2: fixed zero-filled calibration windows; symmetric ambiguous leg
+  counts and conservation, no greedy or cross-window matching.
+- [x] Four regression groups: model failure and completed disagreement,
+  positive/negative concentration cases and resolved team, transfer graphs
+  and window degeneration, exact consent/type gates and repeating fixed
+  request budget settlement.
+- [ ] N-1: independently sourced USDT/USD and USDC/USD price/collateral
+  evidence, depeg detection and held-out normal/stress labels; no assumed
+  parity, no new endpoint or relaxed coverage/NAV gate before explicit
+  independent read-only validation and approval.
