@@ -129,6 +129,28 @@ def _directory(value):
     return resolved
 
 
+# Deployment hour files are never permitted in a state-store directory,
+# including dangling file entries. Shared here to avoid private-module imports.
+_HOUR_FILES=("deployment.private.json","capture.private.json","trust.private.json","hour.private.json")
+_STATE_DBS=("scheduler.sqlite3","account-research.sqlite3","research.sqlite3",
+            "persistent-research.sqlite3","certification-evidence.sqlite3","shadow-checkpoint.sqlite3")
+
+
+def _reject_entries(directory,names):
+    for name in names:
+        try: (directory/name).lstat()
+        except FileNotFoundError: continue
+        raise ValueError(_ERROR)
+
+
+def _reject_hour_files(directory):
+    _reject_entries(directory,_HOUR_FILES)
+
+
+def _reject_state_files(directory):
+    _reject_entries(directory,(db+suffix for db in _STATE_DBS for suffix in ("","-journal","-wal","-shm")))
+
+
 def _unique_pairs(pairs):
     out = {}
     for key, value in pairs:
@@ -207,6 +229,7 @@ class Scheduler:
         if type(create) is not bool or (clock is not None and not callable(clock)):
             raise ValueError(_ERROR)
         self.directory = _directory(directory)
+        _reject_hour_files(self.directory)
         self._dir_identity = _private(self.directory, True)
         self.config = load_config(self.directory)
         self._validate_config()
@@ -231,6 +254,7 @@ class Scheduler:
                     pass
                 else:
                     raise ValueError(_ERROR)
+            _reject_hour_files(self.directory)
             if not os.path.samestat(self._dir_identity, _private(_directory(self.directory), True)):
                 raise ValueError(_ERROR)
             flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
@@ -267,6 +291,7 @@ class Scheduler:
         """Versioned internal extension point; no caller-supplied task or IO."""
 
     def _paths(self):
+        _reject_hour_files(self.directory)
         if not os.path.samestat(self._dir_identity, _private(_directory(self.directory), True)):
             raise ValueError(_ERROR)
         info = _private(self.path)

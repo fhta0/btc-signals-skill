@@ -5,6 +5,8 @@ CI uses the committed Git tree, not a potentially dirty/editable checkout.
 """
 import argparse
 import io
+import importlib.util
+import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import shutil
@@ -13,7 +15,6 @@ import sys
 import tarfile
 import tempfile
 import tomllib
-import venv
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,6 +37,7 @@ MODULES = {
     "crypto_advisor/readiness.py",
     "crypto_advisor/evidence_validation.py", "crypto_advisor/evidence_journal.py",
     "crypto_advisor/shadow_collection.py", "crypto_advisor/shadow_acceptance.py", "crypto_advisor/checkpoint_custody.py",
+    "crypto_advisor/deployment.py",
     "advisor/__init__.py", "advisor/account.py", "advisor/client.py", "advisor/config.py",
     "advisor/demo.py", "advisor/errors.py", "advisor/history.py", "advisor/market.py",
     "advisor/notifications.py", "advisor/public_cli.py", "advisor/risk.py", "advisor/snapshot.py",
@@ -94,14 +96,42 @@ def check(source, workspace):
     print("Wheel and sdist exact file allowlists passed.", flush=True)
 
     # No editable install, inherited site-packages or source-relative working directory.
-    installed = workspace / "venv"
-    venv.EnvBuilder(with_pip=True).create(installed)
+    # Prepare public dependency wheels, then exercise the real offline installer.
+    wheelhouse = workspace / "wheelhouse"
+    wheelhouse.mkdir(mode=0o700)
+    subprocess.run([sys.executable, "-m", "pip", "download", "--only-binary=:all:",
+                    "--dest", str(wheelhouse), str(wheel)], check=True)
+    local_wheel = wheelhouse / wheel.name
+    shutil.copyfile(wheel, local_wheel)
+    private_root = workspace / "deployment-root"
+    private_root.mkdir(mode=0o700)
+    args = [sys.executable, "-I", ROOT / "deploy/install.py", "--root", private_root,
+            "--wheel", local_wheel, "--wheelhouse", wheelhouse, "--sha256",
+            hashlib.sha256(local_wheel.read_bytes()).hexdigest()]
+    if sys.platform == "win32":
+        args.append("--windows-acl-acknowledged")
+        wrapper=["powershell","-NoProfile","-ExecutionPolicy","Bypass","-File",
+                 ROOT/"deploy/install.ps1","-Root",private_root,"-Wheel",local_wheel,
+                 "-Wheelhouse",wheelhouse,"-Sha256",hashlib.sha256(local_wheel.read_bytes()).hexdigest().upper(),
+                 "-WindowsAclAcknowledged"]
+    else:
+        wrapper=["sh",ROOT/"deploy/install.sh",*args[3:]]
+    # Public synthetic wheelhouse only: expose a bounded installer error
+    # category to CI instead of the intentionally redacted CLI exit status.
+    spec=importlib.util.spec_from_file_location("deployment_installer",ROOT/"deploy/install.py")
+    installer=importlib.util.module_from_spec(spec);spec.loader.exec_module(installer)
+    installer.preflight(private_root,local_wheel,wheelhouse,hashlib.sha256(local_wheel.read_bytes()).hexdigest(),
+                        windows_acl_acknowledged=sys.platform=="win32")
+
+    assert run(args, workspace).strip() == b"preflight_ok"
+    assert run(wrapper, workspace).strip() == b"preflight_ok"
+    assert run([*args, "--apply"], workspace).strip() == b"installed_offline"
+    installed = private_root / "runtime"
     scripts = installed / ("Scripts" if sys.platform == "win32" else "bin")
     python = scripts / ("python.exe" if sys.platform == "win32" else "python")
     console = scripts / ("crypto-advisor.exe" if sys.platform == "win32" else "crypto-advisor")
     outside = workspace / "outside"
     outside.mkdir()
-    subprocess.run([str(python), "-m", "pip", "install", str(wheel)], cwd=outside, check=True)
     legacy = run([sys.executable, clean / "scripts/advisor_review.py", "--demo"], outside)
     module = run([python, "-I", "-m", "crypto_advisor", "--demo"], outside)
     command = run([console, "--demo"], outside)
@@ -110,6 +140,7 @@ def check(source, workspace):
     probe = """
 import importlib.util
 import io
+import hashlib
 from contextlib import redirect_stdout
 from pathlib import Path
 import sys
@@ -133,7 +164,7 @@ assert "crypto_advisor.personal_research" not in sys.modules and "crypto_advisor
 assert "crypto_advisor.account_validation" not in sys.modules
 assert "crypto_advisor.public_quotes" not in sys.modules and "crypto_advisor.readiness" not in sys.modules
 assert "crypto_advisor.evidence_validation" not in sys.modules and "crypto_advisor.evidence_journal" not in sys.modules
-assert all(x not in sys.modules for x in ("crypto_advisor.shadow_collection","crypto_advisor.shadow_acceptance","crypto_advisor.checkpoint_custody"))
+assert all(x not in sys.modules for x in ("crypto_advisor.shadow_collection","crypto_advisor.shadow_acceptance","crypto_advisor.checkpoint_custody","crypto_advisor.deployment"))
 import crypto_advisor, advisor, datasource
 for package in (crypto_advisor, advisor, datasource):
     assert Path(package.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
@@ -205,7 +236,9 @@ from crypto_advisor.evidence_journal import EvidenceJournal
 from crypto_advisor.shadow_collection import collect_readonly
 from crypto_advisor.shadow_acceptance import verify_hour
 from crypto_advisor.checkpoint_custody import CheckpointVault
-for operation in (lambda: collect_readonly(key=b"x"*32,previous_ms=0),
+from crypto_advisor.deployment import initialize, capture_hour
+for operation in (lambda: initialize(outside), lambda: capture_hour(outside,previous_ms=0),
+                  lambda: collect_readonly(key=b"x"*32,previous_ms=0),
                   lambda: verify_hour({},evidence_trust={},trust={},at_ms=0),
                   lambda: CheckpointVault(outside,scope_tag="x",origin="fixture",trust={},expected_checkpoint="x"),
                   lambda: validate_evidence({}, trust={}, now_ms=0),

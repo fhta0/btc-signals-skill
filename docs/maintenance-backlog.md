@@ -391,3 +391,48 @@ Accepted three non-blocking test enhancements, unchanged in the reviewed merge:
   provisioning, independent price reasonableness and externally held
   checkpoint recovery, 2 then 24 hourly observations, model evaluation
   and separately authorized email. Do not claim live certification yet.
+
+## PR #15 second review (merged cec42291)
+
+- [x] Low risk: outer role signatures cannot predate the latest inner
+  certificate or revocation evidence availability.
+- [x] Regression: reject a dangling sidecar symlink where the platform
+  supports creating it (otherwise explicitly skip the OS-specific case).
+- [x] Regression: all four role signatures reject sub-second causal inversion;
+  late primary/config evidence also fails the unchanged freshness gate.
+- [x] Regression: longer divergent checkpoint chain and valid revocation
+  transition coverage.
+- [x] V2.6a: isolated private install, local doctor/config, consent-gated
+  single capture and independently signed hourly acceptance with additional
+  nonstable book/mark valuation gate.
+- [ ] Private acceptance still requires independent signed source provisioning,
+  initial baseline, actual account capture, checkpoint recovery and 2–24 hour
+  shadow chain. The 1% extra pilot price envelopes require real-data
+  calibration, not a production threshold relaxation.
+- [ ] Separate existing V2.2c budget lock contention maintenance remains open.
+
+## PR #16 first review (846c5809)
+
+- [x] M1: mandatory independently pinned trust before capture; true single-master
+  roster only for real pilot, exact master scope/role and local receipt matching.
+  Subaccount/multiple roster real deployment is deliberately unsupported.
+- [x] M2: private source wheelhouse and regular single-link wheels, fixed-volume
+  validation, exclusive staged copy of all wheels, project SHA-256 checked during
+  copy and all staged hashes rechecked before install; explicit Windows ACL acknowledgement.
+- [x] L1: scrub pip environment, disable all config files without conflicting pip
+  isolated flag, reject direct dependency references, audit installed metadata.
+- [x] L2: resolved Windows drive and safe wheel names, launcher fallback and
+  case-insensitive valid SHA-256; Windows wrapper preflight in CI.
+- [x] L3: only stablecoin-quoted linear SWAP with matching settlement, positive
+  nonzero notional, separate exact market valuation; inverse/cross/futures blocked.
+- [x] L4: thin private deployment shadow wrapper checks every retained local hour
+  against the existing journal/checkpoint chain and added market gates.
+- [x] L5: bidirectional known SQLite/hour file exclusion, Doctor existing file
+  inspection and redacted API failures.
+- [x] Five added test groups: exact asymmetric book/mark edges, nonstable debt/
+  collateral and short positions, unsupported products, real gates and receipt
+  binding/chain, installer path/permission/link/staging protections.
+- [ ] Separate live private validation still required; no actual ACL verification,
+  dependency provenance certification, real evidence provisioning, calibrated NAV
+  or automatic scheduling. Independently verified empty subaccount roster is mandatory
+  for the single-master pilot. Multi-account deployment deferred.
