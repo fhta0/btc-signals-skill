@@ -240,3 +240,48 @@ Accepted three non-blocking test enhancements, unchanged in the reviewed merge:
   evidence, depeg detection and held-out normal/stress labels; no assumed
   parity, no new endpoint or relaxed coverage/NAV gate before explicit
   independent read-only validation and approval.
+
+## PR #11 second review (merged 946c188; reviewed 53f914d)
+
+- [x] Nit-1: require non-USD pure spot consistency across spotBal, cashBal,
+  eq and positive eqUsd; incomplete/borrowed or mismatched component is not
+  covered. Zero spot with nonzero positive/negative/account USD evidence tests.
+- [x] Unknown trading transfer subcode excluded from all candidate windows
+  and counted in excluded_trading_transfer_rows.
+- [x] Nonpure zero-spot/negative borrow balance regression on full archive.
+
+## V2.5c-3 offline validation contracts
+
+- [x] Fixed synthetic dual-source direct USD quote contract, depeg and
+  disagreement boundaries, explicit collateral/negative liability coverage.
+- [x] Training-only bounded candidate, precommitted chronological holdout
+  with explicit labels and matching identity/false-pair error checks.
+- [ ] Obtain truly independent source provenance, actual account valuation,
+  complete collateral/liability/settlement, finality and independently
+  retained signed labels and split commitment. Real certificate remains
+  impossible to grant in this slice; approve live data and threshold change
+  separately. No private data or credentials in public CI.
+
+
+## PR #12 first review remediation
+
+- [x] M-1: quote observation age and observation-to-receipt latency anchored
+  to the valuation/observation, not late research or label cutoff. Preserve
+  historical depeg diagnostics; reject future data and flag late receipt.
+- [x] M-2: strictly after last training label availability for all holdout
+  sample times, candidate legs, and quote observation times; reject equality.
+- [x] L-1: supported linear swap margin and instrument quote/settlement currency
+  both checked, with no new instrument/scope admission.
+- [x] L-2: exact finite-decimal priced-component value and separate stablecoin
+  liability face-floor stress scenario; uncovered amounts never filled/netted.
+- [x] N-1: exact version/hash/nullable candidate integer-list grid validation
+  before frozen plan comparison; sanitized invalid-input rejection.
+- [x] N-2: nonpure and failed quote/valuation components explicitly counted as
+  unknown and unverified USD; document overlapping diagnostic counters.
+- [x] Five regression groups: false and missed transfer/label scoring, quote
+  age/latency/skew/spread and delayed labels, strict internal feature split,
+  funding/spot USD band and pure USD live rejection, exact decimal values and
+  independent liability/collateral stress with uncovered components.
+- [ ] Actual independent sources, account completeness, label custody and
+  signed live certification remain separate authorized validation work;
+  existing production equity/transfer proof and real NAV hard denial unchanged.
