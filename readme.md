@@ -324,3 +324,11 @@ and bounded training-only calibration with precommitted chronological holdout.
 No real price or NAV certificate, no production rule relaxation or new network
 endpoint; private archive validation needs separate local opt-in.
 See [V2.5c-3 design](docs/v2.5c3-account-validation.md).
+
+### V2.5d-1 read-only readiness (candidate only)
+
+Fixed Kraken/Gemini direct USD trade adapters (explicit public opt-in), gated
+OKX config mode/permission verification, role-separated signed inventory,
+reconciliation and ground-truth manifests, expiring and revocable candidate
+evidence. No real NAV, no new private endpoints, no automated execution.
+See [V2.5d-1 design](docs/v2.5d1-readonly-readiness.md).

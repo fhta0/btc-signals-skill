@@ -48,7 +48,7 @@ def _hash(value):
     return value
 
 
-def _quotes(quotes, valuation_ms, cutoff_ms):
+def _quotes(quotes, valuation_ms, cutoff_ms, *, origin="fixture", sources=SOURCES):
     """Strict fixed two-slot direct USD quote contract; no account-selected scope."""
     ms(valuation_ms); ms(cutoff_ms)
     if valuation_ms > cutoff_ms:
@@ -56,9 +56,9 @@ def _quotes(quotes, valuation_ms, cutoff_ms):
     observations = {}
     for q in _rows(quotes, 4):
         _shape(q, "origin source pair price observed_ms received_ms")
-        if (q["origin"] != "fixture" or type(q["origin"]) is not str
+        if (q["origin"] != origin or type(q["origin"]) is not str
                 or type(q["pair"]) is not str or q["pair"] not in tuple(c+"-USD" for c in COINS)
-                or type(q["source"]) is not str or q["source"] not in SOURCES):
+                or type(q["source"]) is not str or q["source"] not in sources):
             _reject()
         t, r = ms(q["observed_ms"]), ms(q["received_ms"])
         price = _decimal(q["price"], signed=False)
@@ -68,7 +68,7 @@ def _quotes(quotes, valuation_ms, cutoff_ms):
         observations[key] = (price, t, r)
     result = {}
     for coin in COINS:
-        entries = [observations.get((coin, source)) for source in SOURCES]
+        entries = [observations.get((coin, source)) for source in sources]
         if any(e is None or valuation_ms-e[1] > QUOTE_AGE_MS or e[2]-e[1] > QUOTE_AGE_MS for e in entries):
             result[coin] = ("unknown", None)
             continue
@@ -193,7 +193,7 @@ def _coverage(snapshot, scopes, prices):
         if min(cash,units,usd)<0:
             liabilities+=1
         if ccy=="USD":
-            if cash!=units or units!=usd or min(cash,units,usd)<0:
+            if cash!=units or units!=usd or min(cash,units,usd)<0 or (spot is not None and spot!=cash):
                 nonpure+=1; unknown_assets+=1; unverified_usd+=1
             continue
         if ccy in COINS: stable_assets+=1
@@ -250,7 +250,9 @@ def validate_archive(store, ledger, quotes, *, allow_local_archive=False):
             scopes=set()
         coverage=_coverage(p,scopes,prices)
         fresh=0<=cutoff-c["received_ms"]<=FRESH_MS
-        if not fresh or not valid or c["origin"]!="fixture":
+        if (not fresh or not valid or c["origin"]!="fixture"
+                or not rows[-1]["report"]["equity_cross_checked"]
+                or any(exact(p["valuation"].get(k,"0"))!=0 for k in ("earn","classic"))):
             coverage["asset_quote_coverage"]="partial_or_unknown"
     return {"version":VERSION,"origin":c["origin"],"fresh":fresh,
             "stablecoins":{k:v[0] for k,v in prices.items()}, "coverage":coverage,

@@ -285,3 +285,17 @@ Accepted three non-blocking test enhancements, unchanged in the reviewed merge:
 - [ ] Actual independent sources, account completeness, label custody and
   signed live certification remain separate authorized validation work;
   existing production equity/transfer proof and real NAV hard denial unchanged.
+
+## PR #12 second review (merged 89c1f826; reviewed d090df0)
+
+- [x] Low: downgrade fixture component coverage when cross-checked equity is
+  false or earn/classic is nonzero, even if visible balances are priced.
+- [x] Nit: explicit USD spotBal, when supplied, must equal cashBal.
+- [x] Regression: observed-after-valuation, reversed receipt and valuation
+  after cutoff fail closed.
+- [x] Regression: whole-archive equity mismatch, nonzero external subaccount
+  valuation and anomalous USD spotBal downgrade regardless of quote status.
+- [ ] V2.5d-1 validation follow-up: independently confirm actual direct USD
+  trading availability by region, full account inventory/export coverage,
+  independent label custody, revocation freshness/rollback controls,
+  and independently review real certificate issuance. No production NAV change.
