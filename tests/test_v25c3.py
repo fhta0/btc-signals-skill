@@ -486,3 +486,32 @@ def test_depeg_debt_does_not_gain_face_floor_valuation(quote_price):
     out=v.collateral_report([row],quotes(usdt=quote_price),valuation_ms=T,cutoff_ms=T)
     assert out["roles"]["liability"]=={"valued_components":0,"uncovered_components":1,
         "observed_component_value_usd":None,"face_floor_component_value_usd":None}
+
+
+@pytest.mark.parametrize("case",["observed_after_valuation","reverse_receipt","valuation_after_cutoff"])
+def test_review_quote_causal_edges(case):
+    q=quotes()
+    valuation=cutoff=T
+    if case=="observed_after_valuation":
+        q[0].update(observed_ms=T+1,received_ms=T+2); cutoff=T+2
+    elif case=="reverse_receipt": q[0]["received_ms"]=T-1
+    else: valuation=T+1
+    with pytest.raises(ValueError): v.stablecoin_report(q,valuation_ms=valuation,cutoff_ms=cutoff)
+
+
+@pytest.mark.parametrize("case",["equity_mismatch","external","usd_spot"])
+def test_review_archive_diagnostic_downgrade(archive,monkeypatch,case):
+    f,store=archive
+    _set_balances(f,0,[("USD",1000)])
+    if case=="external": f.external=10
+    elif case=="equity_mismatch":
+        f.overrides[a.VALUATION]={"code":"0","data":[{"ts":str(f.now),"totalBal":"1001","details":{"funding":"0","trading":"1000"}}]}
+    else:
+        f.overrides[a.BALANCE]={"code":"0","data":[{"uTime":str(f.now),"totalEq":"1000","details":[
+           {"ccy":"USD","eqUsd":"1000","eq":"1000","cashBal":"1000","spotBal":"1"}]}]}
+    # one immutable archive row, avoid stale timestamp in overrides
+    with f.adapter() as adapter: store.capture_hour(adapter)
+    monkeypatch.setenv("OKX_ADVISOR_V25C3_VALIDATION","1")
+    result=v.validate_archive(store,_both_spot_scopes(f),quotes(f.now),allow_local_archive=True)
+    assert result["coverage"]["asset_quote_coverage"]=="partial_or_unknown"
+    assert not result["real_nav_authorized"]
