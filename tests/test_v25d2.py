@@ -415,7 +415,15 @@ def test_concrete_bounds_and_non_total_projection(evidence,monkeypatch,which):
         _sign_package(p,keys)
     elif which=="rows":
         for row in _both(p):
-            row["dimensions"]["earn"]=[dict(ccy=f"C{i:03}",amount="1",usd="1") for i in range(e.MAX_ROWS+1)]
+            row["dimensions"]["earn"]=[dict(ccy=f"C{i:03}",amount="1",usd="1") for i in range(e.MAX_ROWS)]
+            row["projection"]["valuation"]["earn"]=str(e.MAX_ROWS)
+            row["projection"]["all_accounts_total"]=str(1005+e.MAX_ROWS)
+        _sign_package(p,keys)
+        assert _verify(p,trust,monkeypatch)=="fixture_evidence_candidate"
+        for row in _both(p):
+            row["dimensions"]["earn"].append(dict(ccy=f"C{e.MAX_ROWS:03}",amount="1",usd="1"))
+            row["projection"]["valuation"]["earn"]=str(e.MAX_ROWS+1)
+            row["projection"]["all_accounts_total"]=str(1006+e.MAX_ROWS)
         _sign_package(p,keys)
     elif which=="projection":
         # cashBal can legitimately differ from equity, but two reference
@@ -552,3 +560,63 @@ def test_old_seconds_journal_not_reinterpreted(journal):
     with closing(sqlite3.connect(s.path)) as db, db:
         db.execute("UPDATE meta SET version='2.5d2.0',last_clock=?",(T//1000,))
     with pytest.raises(ValueError): open_store(anchor)
+
+
+@pytest.mark.parametrize("coin,asset_units,asset_usd,debt_units,debt_usd,net_units,net_usd,expected",[
+    ("BTC","1","50000","2","20000","-1","30000",False),
+    ("BTC","1","50000","1","49999","0","1",False),
+    ("BTC","1","50000","2","100000","-1","-50000",True),
+    ("BTC","0.000001","0.05","1","50000","-0.999999","-49999.95",True),
+    ("USDT","100000","100990","100500","99505","-500","1485",False),
+    ("USDT","1000","1000","1001","1001","-1","-1",True),
+])
+def test_same_currency_asset_debt_price_and_sign(evidence,monkeypatch,coin,asset_units,asset_usd,debt_units,debt_usd,net_units,net_usd,expected):
+    from decimal import Decimal
+    p,trust,keys=evidence
+    for row in _both(p):
+        proj=row["projection"];dims=row["dimensions"]
+        proj["spot"]=[dict(ccy=coin,cashBal=net_units,eq=net_units,eqUsd=net_usd,spotBal=None)]
+        proj["trading_equity"]=net_usd;proj["valuation"]["trading"]=net_usd
+        proj["all_accounts_total"]=str(Decimal(125)+Decimal(net_usd))
+        dims["trading"]=[dict(ccy=coin,amount=asset_units,usd=asset_usd)]
+        dims["liabilities"]=[dict(ccy=coin,amount=debt_units,usd=debt_usd)]
+        dims["collateral"]=[]
+        if coin=="USDT":
+            dims["trading"][0]["market_usd"]=asset_units
+            dims["liabilities"][0]["market_usd"]=debt_units
+    _sign_package(p,keys)
+    assert (_verify(p,trust,monkeypatch)=="fixture_evidence_candidate")==expected
+
+
+@pytest.mark.parametrize("field",["pos","notionalUsd","upl","markPx","market_usd","flow_usd"])
+def test_pre_sign_all_numeric_fields(evidence,field):
+    p,trust,keys=evidence
+    row=p["primary"]["accounts"][0]
+    if field=="market_usd":
+        _stable(p,"USDT","mixed")
+        row["dimensions"]["funding"][0]["market_usd"]="1000.250"
+    elif field=="flow_usd":
+        flow=row["dimensions"]["cash_flows"][0]
+        flow["usd"]+=".0"
+    else:
+        pos=row["dimensions"]["positions"][0]
+        pos[field]+=".0"
+    with pytest.raises(ValueError): e.dimension_manifest(p["primary"],p["quote_batch"])
+
+
+def test_stablecoin_gross_debt_market_price_compatibility(evidence,monkeypatch):
+    p,trust,keys=evidence
+    for row in p["quote_batch"]["quotes"]:
+        if row["pair"]=="USDT-USD" and row["source"]==e.SOURCES[1]: row["price"]="1.001"
+    for row in _both(p):
+        proj=row["projection"];dims=row["dimensions"]
+        proj["spot"]=[dict(ccy="USDT",cashBal="-500",eq="-500",eqUsd="-500",spotBal=None)]
+        proj["trading_equity"]="-500";proj["valuation"]["trading"]="-500";proj["all_accounts_total"]="-375"
+        dims["trading"]=[dict(ccy="USDT",amount="100000",usd="100000",market_usd="100000")]
+        dims["liabilities"]=[dict(ccy="USDT",amount="100500",usd="100500",market_usd="100500")]
+        dims["collateral"]=[]
+    _sign_package(p,keys)
+    assert _verify(p,trust,monkeypatch)=="fixture_evidence_candidate"
+    for row in _both(p): row["dimensions"]["liabilities"][0]["market_usd"]="100600.5"
+    _sign_package(p,keys)
+    assert _verify(p,trust,monkeypatch)=="blocked"

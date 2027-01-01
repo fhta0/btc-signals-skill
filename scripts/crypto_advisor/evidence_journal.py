@@ -132,7 +132,7 @@ class EvidenceJournal(q.Scheduler):
         return tail,latest,records,count,size
 
     @contextmanager
-    def _read(self):
+    def _read(self, *, include_history=False):
         self._guard()
         try:
             self._paths()
@@ -144,7 +144,13 @@ class EvidenceJournal(q.Scheduler):
                 db.execute("BEGIN")
                 self._paths()
                 now=self._now()
-                yield now,self._validate(db,now)
+                result=self._validate(db,now)
+                if include_history:
+                    events=[(digest,json.loads(raw,object_pairs_hook=q._unique_pairs)) for digest,raw in
+                            db.execute("SELECT digest,payload FROM evidence_events ORDER BY seq")]
+                    yield now,result,events
+                else:
+                    yield now,result
                 self._paths()
         except (OSError,sqlite3.Error):
             raise ValueError(a._ERROR) from None

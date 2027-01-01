@@ -355,3 +355,17 @@ Accepted three non-blocking test enhancements, unchanged in the reviewed merge:
   nonstable price evidence and checkpoint custody remain unverified.
   Old journals have no automatic migration or authorization; never reset a
   revocation lineage as continuation. Production NAV hard denial unchanged.
+
+## PR #14 second review (merged 6a4d9769)
+
+- [x] Low risk: same-currency gross asset/liability and net direction
+  consistency, including stablecoin independent market valuation.
+- [x] Low risk: validate position decimal fields before signing.
+- [x] Regression: same-currency gross/debt and net-direction boundaries;
+  pre-sign noncanonical stablecoin market_usd and cash_flows.usd rejection.
+- [x] Regression: exercise actual 128-row dimension capacity and 129-row rejection.
+- [x] V2.5d-3 offline raw pagination replay, configuration and nonstable
+  price attestations, separate checkpoint ledger/recovery and hourly acceptance.
+- [ ] Authorized independent real exports, live nonstable sources, external
+  backup custody, real hourly execution and unsupported cashflow patterns:
+  not yet operationally validated. NAV remains hard-denied.

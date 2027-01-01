@@ -35,6 +35,7 @@ MODULES = {
     "crypto_advisor/public_quotes.py",
     "crypto_advisor/readiness.py",
     "crypto_advisor/evidence_validation.py", "crypto_advisor/evidence_journal.py",
+    "crypto_advisor/shadow_collection.py", "crypto_advisor/shadow_acceptance.py", "crypto_advisor/checkpoint_custody.py",
     "advisor/__init__.py", "advisor/account.py", "advisor/client.py", "advisor/config.py",
     "advisor/demo.py", "advisor/errors.py", "advisor/history.py", "advisor/market.py",
     "advisor/notifications.py", "advisor/public_cli.py", "advisor/risk.py", "advisor/snapshot.py",
@@ -132,6 +133,7 @@ assert "crypto_advisor.personal_research" not in sys.modules and "crypto_advisor
 assert "crypto_advisor.account_validation" not in sys.modules
 assert "crypto_advisor.public_quotes" not in sys.modules and "crypto_advisor.readiness" not in sys.modules
 assert "crypto_advisor.evidence_validation" not in sys.modules and "crypto_advisor.evidence_journal" not in sys.modules
+assert all(x not in sys.modules for x in ("crypto_advisor.shadow_collection","crypto_advisor.shadow_acceptance","crypto_advisor.checkpoint_custody"))
 import crypto_advisor, advisor, datasource
 for package in (crypto_advisor, advisor, datasource):
     assert Path(package.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
@@ -200,7 +202,13 @@ from crypto_advisor.public_quotes import collect_quotes
 from crypto_advisor.readiness import inspect_mode
 from crypto_advisor.evidence_validation import validate_evidence
 from crypto_advisor.evidence_journal import EvidenceJournal
-for operation in (lambda: validate_evidence({}, trust={}, now_ms=0),
+from crypto_advisor.shadow_collection import collect_readonly
+from crypto_advisor.shadow_acceptance import verify_hour
+from crypto_advisor.checkpoint_custody import CheckpointVault
+for operation in (lambda: collect_readonly(key=b"x"*32,previous_ms=0),
+                  lambda: verify_hour({},evidence_trust={},trust={},at_ms=0),
+                  lambda: CheckpointVault(outside,scope_tag="x",origin="fixture",trust={},expected_checkpoint="x"),
+                  lambda: validate_evidence({}, trust={}, now_ms=0),
                   lambda: EvidenceJournal(outside, scope_tag="x", origin="fixture", trust={}, expected_checkpoint="x"),
                   lambda: research_archive(store, demo_ledger()), lambda: calibration_report(store),
                   lambda: validate_archive(store, demo_ledger(), []),
