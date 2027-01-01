@@ -10,7 +10,7 @@ from . import scheduler as q, account_readonly as a, evidence_journal as j
 from .account_validation import _hash
 from .shadow_collection import VERSION, consent
 
-DB_NAME="shadow-checkpoint.sqlite3"
+DB_NAME=j.CHECKPOINT_DB_NAME
 _EXTRA="""CREATE TABLE checkpoint (id INTEGER PRIMARY KEY CHECK(id=1), pin TEXT NOT NULL,
     records INTEGER NOT NULL CHECK(records>=0), tail TEXT NOT NULL) STRICT"""
 
@@ -30,6 +30,13 @@ class CheckpointVault(q.Scheduler):
         self._expected_head=_hash(expected_checkpoint)
         if create and self._expected_head!=self._pin: a.reject()
         super().__init__(directory,create=create,clock=clock if clock is not None else lambda:time.time_ns()//1_000_000)
+
+    def _validate_config(self):
+        j._reject_peer_database(self.directory,j.DB_NAME)
+
+    def _paths(self):
+        super()._paths()
+        j._reject_peer_database(self.directory,j.DB_NAME)
 
     def _guard(self):
         consent(self._local,self._origin,self._live)
@@ -60,6 +67,7 @@ class CheckpointVault(q.Scheduler):
                 db.execute("PRAGMA foreign_keys=ON")
                 if db.execute("PRAGMA journal_mode").fetchone()!=("delete",): a.reject()
                 db.execute("BEGIN")
+                self._paths()
                 yield self._validate(db,self._now())
                 self._paths()
         except (OSError,sqlite3.Error):

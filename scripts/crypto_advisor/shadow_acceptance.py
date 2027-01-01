@@ -54,6 +54,19 @@ def _expected_flows(bills,flows):
         expected[b["id"]]=(kind,b["ts"],b["ccy"],b["delta"],b["delta"])
     actual={f["id"]:(f["kind"],f["observed_ms"],f["ccy"],f["amount"],f["usd"]) for f in flows}
     if expected!=actual: a.reject()
+    # A globally balanced transfer identifier does not establish that the
+    # particular funding/trading legs belong to the same account.
+    sources={b["id"]:b["source"] for b in bills}
+    pairs={}
+    for f in flows:
+        if f["kind"]=="internal":
+            pairs.setdefault(f["transfer_id"],[]).append(f)
+    for legs in pairs.values():
+        if len(legs)!=2: a.reject()
+        x,y=legs
+        if (sources[x["id"]]==sources[y["id"]] or x["ccy"]!=y["ccy"]
+                or x["observed_ms"]!=y["observed_ms"]
+                or a.exact(x["amount"])+a.exact(y["amount"])!=0): a.reject()
 
 
 def _prices(package,frame,trust,valuation,at):
@@ -88,8 +101,9 @@ def _prices(package,frame,trust,valuation,at):
     for ccy in needed:
         x,t=a_marks[ccy];y,u=b_marks[ccy]
         if abs(t-u)>QUOTE_SKEW_MS or abs(x-y)>min(x,y)*DIVERGENCE: a.reject()
-    # Independent market intervals determined by both observations; don't
-    # equate either with exchange book prices or add marks to NAV.
+    # Coverage and dual-source agreement only. No independent market_usd or
+    # reasonableness comparison to book USD / derivative markPx yet. Do not
+    # equate spot observations with exchange book prices or add marks to NAV.
     return len(needed)
 
 
@@ -141,6 +155,7 @@ def _verify_hour(frame,evidence_trust,trust,at):
         if (cap["scope_tag"]!=tag or prev["scope_tag"]!=tag or refrow["scope_tag"]!=tag or configrow["scope_tag"]!=tag
                 or cap["origin"]!=origin or cap["master_scope_tag"]!=master or configrow["master_scope_tag"]!=master
                 or cap["from_ms"]!=lo or c["snapshot"]!=row["projection"]
+                or not c["received_ms"]<=p["primary"]["available_ms"]
                 or not c["received_ms"]<=ref["available_ms"] or not cap["mode"]["received_ms"]<=cfg["available_ms"]
                 or refrow["capture_hash"]!=_digest(cap) or refrow["bills_hash"]!=_digest(c["bills"])
                 or refrow["previous_hash"]!=_digest(prev["projection"])): a.reject()
