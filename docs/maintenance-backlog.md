@@ -240,3 +240,24 @@ Accepted three non-blocking test enhancements, unchanged in the reviewed merge:
   evidence, depeg detection and held-out normal/stress labels; no assumed
   parity, no new endpoint or relaxed coverage/NAV gate before explicit
   independent read-only validation and approval.
+
+## PR #11 second review (merged 946c188; reviewed 53f914d)
+
+- [x] Nit-1: require non-USD pure spot consistency across spotBal, cashBal,
+  eq and positive eqUsd; incomplete/borrowed or mismatched component is not
+  covered. Zero spot with nonzero positive/negative/account USD evidence tests.
+- [x] Unknown trading transfer subcode excluded from all candidate windows
+  and counted in excluded_trading_transfer_rows.
+- [x] Nonpure zero-spot/negative borrow balance regression on full archive.
+
+## V2.5c-3 offline validation contracts
+
+- [x] Fixed synthetic dual-source direct USD quote contract, depeg and
+  disagreement boundaries, explicit collateral/negative liability coverage.
+- [x] Training-only bounded candidate, precommitted chronological holdout
+  with explicit labels and matching identity/false-pair error checks.
+- [ ] Obtain truly independent source provenance, actual account valuation,
+  complete collateral/liability/settlement, finality and independently
+  retained signed labels and split commitment. Real certificate remains
+  impossible to grant in this slice; approve live data and threshold change
+  separately. No private data or credentials in public CI.

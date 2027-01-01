@@ -77,14 +77,16 @@ def _account(row, chain, cutoff, scopes):
         if exact(x["bal"]) and x["ccy"]!="USD":
             relevant.add((x["ccy"]+"-USDT",Market.SPOT))
     for x in p["spot"]:
-        if x["spotBal"] is None and (exact(x["cashBal"]) or exact(x["eq"])):
-            # cash/equity is not a verified pure spot balance.
-            if x["ccy"]!="USD":
-                unsupported=True
-        elif x["spotBal"] is not None and exact(x["spotBal"]) and x["ccy"]!="USD":
+        if x["ccy"]=="USD":
+            continue
+        spot=None if x["spotBal"] is None else exact(x["spotBal"])
+        cash,eq_usd,units=(exact(x[k]) for k in ("cashBal","eqUsd","eq"))
+        if not any((spot,cash,eq_usd,units)):
+            continue
+        if spot is not None and spot==cash==units>0 and eq_usd>0:
             relevant.add((x["ccy"]+"-USDT",Market.SPOT))
-        if x["ccy"]!="USD" and (exact(x["cashBal"]) or exact(x["eq"])):
-            relevant.add((x["ccy"]+"-USDT",Market.SPOT))
+        else:
+            unsupported=True
     for x in p["positions"]:
         if x["instType"]=="SWAP":
             relevant.add((x["instId"],Market.SWAP))

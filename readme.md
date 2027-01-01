@@ -314,3 +314,13 @@ model stages reuse existing adapter and persistent budget only with separate
 authorization (zero paid calls by default). No private data in model prompts,
 no certified live NAV or relaxed cashflow proof. Fixture single/team evaluation
 measures safety/coverage only. See [V2.5c-2 design](docs/v2.5c2-personal-research.md).
+
+
+### V2.5c-3 account validation (offline contracts)
+
+Fixed fixture direct USD price evidence for USDT/USDC, depeg and source
+disagreement diagnostics, conservative collateral/liability component coverage,
+and bounded training-only calibration with precommitted chronological holdout.
+No real price or NAV certificate, no production rule relaxation or new network
+endpoint; private archive validation needs separate local opt-in.
+See [V2.5c-3 design](docs/v2.5c3-account-validation.md).
