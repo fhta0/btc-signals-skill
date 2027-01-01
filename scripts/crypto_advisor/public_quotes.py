@@ -59,7 +59,7 @@ def _parse(source, coin, payload):
             observed = ms(-(-ticks.numerator // ticks.denominator))
             price, volume, trade_id = row[0], row[1], row[6]
         else:
-            if type(row) is not dict or (row.get("broken") is not None and row["broken"] is not False):
+            if type(row) is not dict or ("broken" in row and row["broken"] is not False):
                 reject()
             observed = ms(row.get("timestampms"))
             ticks = Fraction(observed)
