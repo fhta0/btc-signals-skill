@@ -5,7 +5,6 @@ The verifier checks fixture scope, completeness and boundary semantics, not
 exchange authenticity. Cashflow-adjusted NAV uses exact rational arithmetic.
 """
 from dataclasses import dataclass
-from decimal import Decimal, localcontext, ROUND_HALF_EVEN
 from fractions import Fraction
 
 from .scheduler import HOUR, MAX_TIME
@@ -85,7 +84,7 @@ def verify_account(account, slot):
         return None
     funding = _integer(account["funding_cents"])
     trading = _integer(account["trading_cents"], -_MAX_CENTS)
-    equity = _integer(account["equity_cents"], 1)
+    equity = _integer(account["equity_cents"], -_MAX_CENTS)
     spot = _integer(account["spot_cents"])
     if funding + trading != equity:
         _reject()
@@ -136,12 +135,13 @@ def verify_statement(statement, slot):
 def _display(value):
     if value is None:
         return None
-    with localcontext() as ctx:
-        ctx.prec = 80
-        n = (Decimal(value.numerator) / Decimal(value.denominator)).quantize(
-            Decimal("0.000000000000000001"), rounding=ROUND_HALF_EVEN)
-    text = format(n, "f").rstrip("0").rstrip(".")
-    return text if text not in ("", "-0") else "0"
+    scale = 10**18
+    quotient, remainder = divmod(abs(value.numerator) * scale, value.denominator)
+    if 2 * remainder > value.denominator or (2 * remainder == value.denominator and quotient % 2):
+        quotient += 1
+    whole, fractional = divmod(quotient, scale)
+    sign = "-" if value < 0 and quotient else ""
+    return sign + f"{whole}.{fractional:018d}".rstrip("0").rstrip(".")
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +164,8 @@ def reconcile(slot, account, statement, prior=None):
     nav = peak = maximum = drawdown = None
     if equity is None:
         reason = "incomplete_account"
+    elif equity <= 0:
+        reason = "nonpositive_equity"
     elif prior is None:
         # First observation has no proven opening balance; ignore the incoming flow.
         nav = peak = Fraction(1)
@@ -204,8 +206,8 @@ def reconcile(slot, account, statement, prior=None):
               "nav": _display(nav), "peak": _display(peak),
               "drawdown_fraction": _display(drawdown), "max_drawdown_fraction": _display(maximum),
               "gross_contract_notional_usd": _display(Fraction(gross, 100)) if gross is not None else None,
-              "gross_contract_notional_over_scope_equity": _display(Fraction(gross, equity)) if equity is not None else None,
-              "spot_value_over_scope_equity": _display(Fraction(spot, equity)) if equity is not None else None,
+              "gross_contract_notional_over_scope_equity": _display(Fraction(gross, equity)) if equity is not None and equity > 0 else None,
+              "spot_value_over_scope_equity": _display(Fraction(spot, equity)) if equity is not None and equity > 0 else None,
               "drawdown_target_fraction": "0.20", "drawdown_gate": gate,
               "risk_increase_authorized": False}
     return Chain(slot, equity, nav, peak, maximum), report

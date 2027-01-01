@@ -452,3 +452,239 @@ def test_two_processes_record_once(state):
                 child.kill()
                 child.communicate()
     assert s.status()["total_records"] == s.status()["jobs"]["succeeded"] == 1
+
+
+@pytest.mark.parametrize("equity", [0, -100])
+@pytest.mark.parametrize("initial", [True, False])
+def test_nonpositive_equity_is_a_recorded_break(equity, initial):
+    prior = None
+    slot = START
+    if not initial:
+        prior, _ = pf.reconcile(slot, account(slot, 100_000), statement(slot))
+        slot += HOUR
+    broken, report = pf.reconcile(slot, account(slot, equity), statement(slot), prior)
+    assert report["account_complete"] and report["reason"] == "nonpositive_equity"
+    assert report["nav"] is None and report["gross_contract_notional_over_scope_equity"] is None
+    assert report["spot_value_over_scope_equity"] is None
+    assert report["risk_increase_authorized"] is False
+    slot += HOUR
+    _, later = pf.reconcile(slot, account(slot, 100_000), statement(slot), broken)
+    assert later["reason"] == "broken_history" and later["nav"] is None
+
+
+def test_nonpositive_equity_persisted(state, monkeypatch):
+    _, clock, s = state
+    real = pr.fixture_account
+    monkeypatch.setattr(pr, "fixture_account", lambda slot: account(slot, 0) if slot == START else real(slot))
+    assert s.run_once()["latest"]["portfolio"]["reason"] == "nonpositive_equity"
+    clock.now += HOUR
+    assert s.run_once()["latest"]["portfolio"]["reason"] == "broken_history"
+
+
+def test_first_incomplete_account_never_reanchors():
+    a = account(START, 100_000)
+    a.update(complete=False, funding_cents=None, trading_cents=None, equity_cents=None,
+             spot_cents=None, positions=None)
+    broken, r = pf.reconcile(START, a, statement(START))
+    assert r["reason"] == "incomplete_account"
+    slot = START + HOUR
+    _, r = pf.reconcile(slot, account(slot, 100_000), statement(slot), broken)
+    assert r["reason"] == "broken_history" and r["nav"] is None
+
+
+@pytest.mark.parametrize("nav,equity", [(Fraction(1, 10**18), 1), (Fraction(10**18), 3)])
+def test_nav_bounds_break(nav, equity):
+    prior = pf.Chain(START, 2, nav, nav, Fraction(0))
+    slot = START + HOUR
+    broken, r = pf.reconcile(slot, account(slot, equity), statement(slot), prior)
+    assert r["reason"] == "nav_bounds" and r["nav"] is None
+    slot += HOUR
+    _, r = pf.reconcile(slot, account(slot, 100), statement(slot), broken)
+    assert r["reason"] == "broken_history"
+
+
+@pytest.mark.parametrize("equity,flow", [(90_000, -50_000), (85_000, 500_000), (90_000, 500_000)])
+def test_pure_flow_does_not_change_nav_or_drawdown(equity, flow):
+    prior, _ = pf.reconcile(START, account(START, 100_000), statement(START))
+    slot = START + HOUR
+    prior, before = pf.reconcile(slot, account(slot, equity), statement(slot), prior)
+    slot += HOUR
+    f = statement(slot)
+    f.update(count=1, events=[{"sequence": 1, "at": slot,
+        "kind": "deposit" if flow > 0 else "withdrawal",
+        "from": "external" if flow > 0 else "trading",
+        "to": "funding" if flow > 0 else "external", "cents": abs(flow)}])
+    _, after = pf.reconcile(slot, account(slot, equity + flow), f, prior)
+    for k in ("nav", "drawdown_fraction", "max_drawdown_fraction", "drawdown_gate"):
+        assert before[k] == after[k]
+
+
+def test_exact_single_rounding():
+    scale = 10**18
+    midpoint = Fraction(5, 2 * scale)
+    tiny = Fraction(1, 10**100)
+    assert pf._display(midpoint) == "0.000000000000000002"
+    assert pf._display(midpoint + tiny) == "0.000000000000000003"
+    assert pf._display(midpoint - tiny) == "0.000000000000000002"
+    assert pf._display(-midpoint - tiny) == "-0.000000000000000003"
+    assert pf._display(-tiny) == "0"
+
+
+def test_read_only_archive_and_idle_tick_do_not_write(state, monkeypatch):
+    import os
+    directory, clock, s = state
+    s.run_once()
+    clock.now += HOUR
+    s.tick()
+    s.claim()  # deliberately leave running job; history must not expire it
+    path = directory / pr.DB_NAME
+    before = path.read_bytes()
+    clock.now += 40 * 86400
+    actual = sqlite3.connect
+    def read_only(database, *args, **kwargs):
+        assert database.endswith("?mode=ro")
+        return actual(database, *args, **kwargs)
+    monkeypatch.setattr(sqlite3, "connect", read_only)
+    if os.name == "posix":
+        path.chmod(0o400)
+        directory.chmod(0o500)
+    try:
+        archived = pr.ResearchScheduler(directory, clock=clock)
+        assert archived.history()["total_records"] == 1
+        assert archived.status()["jobs"]["running"] == 1
+        assert not archived.status()["latest_fresh"]
+        clock.now = START - HOUR
+        assert archived.history()["total_records"] == 1
+        assert path.read_bytes() == before
+    finally:
+        if os.name == "posix":
+            directory.chmod(0o700)
+            path.chmod(0o600)
+
+
+def test_idle_tick_read_only(state, monkeypatch):
+    directory, clock, s = state
+    s.run_once()
+    clock.now += q.WINDOW
+    before = (directory / pr.DB_NAME).read_bytes()
+    def forbidden(*a, **kw):
+        pytest.fail("Idle tick used write transaction")
+    monkeypatch.setattr(s, "_research_tx", forbidden)
+    assert s.run_once()["total_records"] == 1
+    assert (directory / pr.DB_NAME).read_bytes() == before
+
+
+def test_research_minimum_lease(tmp_path):
+    directory = config(tmp_path / "private", lease_seconds=29)
+    with pytest.raises(ValueError):
+        pr.ResearchScheduler(directory, create=True)
+    assert not (directory / pr.DB_NAME).exists()
+    # V2.5a still supports short leases.
+    q.Scheduler(directory, create=True)
+
+
+def test_single_record_capacity_terminal_and_replay(state, monkeypatch):
+    directory, clock, s = state
+    s.tick()
+    claim = s.claim()
+    with monkeypatch.context() as m:
+        m.setattr(pr, "_MAX_RECORD_BYTES", 10)
+        assert s.complete(claim, succeeded=True)
+        assert s.status()["jobs"]["failed"] == 1
+        assert s.history()["total_records"] == 0
+    clock.now += HOUR
+    assert s.run_once()["total_records"] == 1
+    monkeypatch.setattr(pr, "_MAX_RECORD_BYTES", 10)
+    with pytest.raises(ValueError):
+        s.history()
+
+
+def test_capacity_after_claim_is_terminal(state, monkeypatch):
+    _, clock, s = state
+    s.run_once()
+    clock.now += HOUR
+    s.tick()
+    claim = s.claim()
+    monkeypatch.setattr(pr, "_MAX_RECORDS", 1)
+    assert s.complete(claim, succeeded=True)
+    assert s.status()["jobs"]["failed"] == 1
+    assert s.history()["total_records"] == 1
+
+
+def test_full_ledger_replay_fits_minimum_lease(tmp_path, monkeypatch):
+    import time
+    directory = config(tmp_path / "private", lease_seconds=pr._MIN_LEASE_SECONDS, retention_days=31)
+    clock = Clock()
+    s = pr.ResearchScheduler(directory, create=True, clock=clock)
+    # Seed genuine canonical rows in one transaction; avoid quadratic setup.
+    prior, tail = None, pr._ZERO
+    with closing(sqlite3.connect(directory / pr.DB_NAME)) as db:
+        for i in range(pr._MAX_RECORDS - 1):
+            slot = START + i * HOUR
+            prior, data = pr._payload(slot, pr._observe(slot), prior)
+            raw = canonical(data)
+            tail = pr._hash([tail, slot, slot, 1, raw])
+            db.execute("INSERT INTO research VALUES (?,?,?,?,?)", (slot, slot, 1, raw, tail))
+            db.execute("INSERT INTO jobs VALUES (?,'succeeded',1,?,NULL,NULL,?,1)", (slot, slot, slot))
+        db.execute("UPDATE research_meta SET records=?,tail=?", (pr._MAX_RECORDS - 1, tail))
+        clock.now = START + (pr._MAX_RECORDS - 1) * HOUR
+        db.execute("UPDATE meta SET last_clock=?", (clock.now,))
+        db.commit()
+    actual = s._replay
+    calls = []
+    def traced(*args):
+        start = time.monotonic()
+        result = actual(*args)
+        calls.append(time.monotonic() - start)
+        return result
+    monkeypatch.setattr(s, "_replay", traced)
+    start = time.monotonic()
+    s._clock = lambda: clock.now + int(time.monotonic() - start)
+    result = s.run_once()
+    assert result["total_records"] == pr._MAX_RECORDS and result["capacity_exhausted"]
+    assert len(calls) == 3  # admission/claim, completion, read-only status
+    assert calls[1] < pr._MIN_LEASE_SECONDS
+
+
+def test_racing_create_native_fileexists_redacted(tmp_path, monkeypatch):
+    import errno
+    directory = config(tmp_path / "SYNTHETIC_PRIVATE_SENTINEL")
+    def race(path, *a, **kw):
+        raise FileExistsError(errno.EEXIST, "File exists", str(path))
+    monkeypatch.setattr(q.os, "open", race)
+    with pytest.raises(FileExistsError) as err:
+        pr.ResearchScheduler(directory, create=True)
+    assert err.value.filename is None and "SYNTHETIC_PRIVATE" not in str(err.value)
+
+
+def test_cli_init_tick_history_encoding_and_errors(tmp_path, monkeypatch, capsys):
+    import io
+    from crypto_advisor.cli import main
+    directory = config(tmp_path / "SYNTHETIC_PRIVATE_SENTINEL")
+    monkeypatch.setattr(q.time, "time", lambda: START)
+    init = ["--persistent-research-init", str(directory)]
+    tick = ["--persistent-research-tick", str(directory)]
+    history = ["--persistent-research-history", str(directory)]
+    assert main(init) == 0
+    assert json.loads(capsys.readouterr().out)["total_records"] == 0
+    assert main(init) == 2
+    assert "SYNTHETIC_PRIVATE" not in capsys.readouterr().err
+    assert main(tick) == 0
+    assert json.loads(capsys.readouterr().out)["total_records"] == 1
+    before = (directory / pr.DB_NAME).read_bytes()
+    buffer = io.BytesIO()
+    with monkeypatch.context() as m:
+        output = io.TextIOWrapper(buffer, encoding="cp1252")
+        m.setattr(sys, "stdout", output)
+        assert main(history) == 0
+        output.flush()
+        assert json.loads(buffer.getvalue().decode("cp1252"))["total_records"] == 1
+        output.detach()
+    assert (directory / pr.DB_NAME).read_bytes() == before
+    for error in (BrokenPipeError("SYNTHETIC_PRIVATE_SENTINEL"), RuntimeError("SYNTHETIC_PRIVATE_SENTINEL")):
+        def fail(*args):
+            raise error
+        with monkeypatch.context() as m:
+            m.setattr("crypto_advisor.cli.write_json", fail)
+            assert main(history) == 2
+        assert "SYNTHETIC_PRIVATE" not in capsys.readouterr().err

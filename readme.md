@@ -289,5 +289,8 @@ private research database with four synthetic hours, atomic queue/record
 commit, strict synthetic account/cashflow checks and cashflow-adjusted NAV
 and drawdown. See [V2.5b design](docs/v2.5b-persistent-research.md) for
 explicit offline initialization/tick/history, retention and future gates.
+Research leases require 30–120 seconds; history/status use read-only snapshots
+and never perform retention cleanup. A structurally valid nonpositive equity
+produces an auditable permanent NAV break.
 No real account, paid model, mail or automatic trading is available in this
 supervisor; no cloud service deployed.

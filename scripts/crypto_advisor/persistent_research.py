@@ -3,10 +3,11 @@
 The successful job and research record commit together under the V2.5a lease
 fence. No live source, credential reader, notification or external adapter.
 """
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
+import sqlite3
 
 from . import scheduler as queue
 from .agent_schema import validated_response
@@ -17,6 +18,7 @@ from .portfolio_fixture import fixture_account, fixture_statement, reconcile
 
 VERSION = "2.5b.0"
 DB_NAME = "research.sqlite3"
+_MIN_LEASE_SECONDS = 30
 _MAX_RECORDS = 744
 _MAX_RECORD_BYTES = 24_000
 _MAX_HISTORY_BYTES = 10_000_000
@@ -117,6 +119,10 @@ class ResearchScheduler(queue.Scheduler):
     _schema = queue._SCHEMA + _EXTRA
     _expected = {**queue._EXPECTED, "research_meta": _EXTRA[0], "research": _EXTRA[1]}
 
+    def _validate_config(self):
+        if self.config.lease_seconds < _MIN_LEASE_SECONDS:
+            _reject()
+
     def _initialize_extra(self, db):
         db.execute("INSERT INTO research_meta VALUES (1,0,?)", (_ZERO,))
 
@@ -163,7 +169,35 @@ class ResearchScheduler(queue.Scheduler):
 
     def _validate(self, db, now):
         super()._validate(db, now)
-        self._replay(db, now)
+        return self._replay(db, now)
+
+    def _open_existing(self):
+        # Opening an archive must not advance its recorded clock or obtain a write lock.
+        with self._read_snapshot():
+            pass
+
+    @contextmanager
+    def _read_snapshot(self):
+        """Validate one consistent read-only snapshot at its stored time watermark."""
+        try:
+            self._paths()
+            with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
+                db.execute("PRAGMA trusted_schema=OFF")
+                db.execute("PRAGMA foreign_keys=ON")
+                db.execute("PRAGMA query_only=ON")
+                if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+                    _reject()
+                db.execute("BEGIN")
+                self._paths()
+                row = db.execute("SELECT last_clock FROM meta WHERE id=1").fetchone()
+                if row is None or type(row[0]) is not int or not 0 <= row[0] <= queue.MAX_TIME - queue.HOUR:
+                    _reject()
+                now = row[0]
+                replay = self._validate(db, now)
+                yield db, now, replay
+                self._paths()
+        except (sqlite3.Error, OSError):
+            raise ValueError(_ERROR) from None
 
     def _refresh(self, db, previous):
         now = self._now()
@@ -173,11 +207,15 @@ class ResearchScheduler(queue.Scheduler):
         return now
 
     @contextmanager
+    def _research_tx(self, initialize=False):
+        with super()._tx(initialize=initialize, include_validation=True) as (db, now, replay):
+            # Replay belongs to this exact transaction; never cache across transactions.
+            yield db, now if initialize else self._refresh(db, now), replay
+
+    @contextmanager
     def _tx(self, initialize=False):
-        with super()._tx(initialize=initialize) as (db, now):
-            # Full historical replay may take time. Refresh the clock under lock
-            # before queue admission/claim; final completion refreshes again.
-            yield db, now if initialize else self._refresh(db, now)
+        with self._research_tx(initialize=initialize) as (db, now, _):
+            yield db, now
 
     def _full(self, db):
         count, size = db.execute("SELECT count(*),coalesce(sum(length(payload)),0) FROM research").fetchone()
@@ -186,13 +224,16 @@ class ResearchScheduler(queue.Scheduler):
     def tick(self):
         with self._tx() as (db, now):
             self._maintain(db, now)
-            slot = now // queue.HOUR * queue.HOUR
-            if slot < queue.HOUR or now >= slot + queue.WINDOW or self._full(db):
-                return False
-            cursor = db.execute("INSERT INTO jobs VALUES (?,'queued',0,?,NULL,NULL,NULL,NULL) ON CONFLICT(slot) DO NOTHING", (slot, now))
-            if cursor.rowcount:
-                self._event(db, slot, now, 0, "scheduled")
-            return bool(cursor.rowcount)
+            return self._schedule(db, now)
+
+    def _schedule(self, db, now):
+        slot = now // queue.HOUR * queue.HOUR
+        if slot < queue.HOUR or now >= slot + queue.WINDOW or self._full(db):
+            return False
+        cursor = db.execute("INSERT INTO jobs VALUES (?,'queued',0,?,NULL,NULL,NULL,NULL) ON CONFLICT(slot) DO NOTHING", (slot, now))
+        if cursor.rowcount:
+            self._event(db, slot, now, 0, "scheduled")
+        return bool(cursor.rowcount)
 
     def _finish(self, db, slot, now, attempt, status):
         # Even an accidental call to the base task-completion path cannot publish
@@ -212,15 +253,18 @@ class ResearchScheduler(queue.Scheduler):
             except Exception:
                 # Pure fixture failure; no exception text or partial report persisted.
                 pass
-        with self._tx() as (db, now):
+        with self._research_tx() as (db, now, replay):
             self._maintain(db, now)
             row = db.execute("SELECT attempts,token FROM jobs WHERE slot=? AND status='running'", (claim.slot,)).fetchone()
             if row != (claim.attempt, claim.token):
                 return False
-            if outputs is None or self._full(db):
+            if self._full(db):
+                self._finish(db, claim.slot, now, claim.attempt, "failed")
+                return True
+            if outputs is None:
                 self._retry(db, claim.slot, now, claim.attempt)
                 return True
-            prior, tail, _, size = self._replay(db, now)
+            prior, tail, _, size = replay
             try:
                 _, data = _payload(claim.slot, outputs, prior)
                 raw = canonical(data)
@@ -231,8 +275,11 @@ class ResearchScheduler(queue.Scheduler):
             row = db.execute("SELECT attempts,token FROM jobs WHERE slot=? AND status='running'", (claim.slot,)).fetchone()
             if row != (claim.attempt, claim.token):
                 return False
-            if raw is None or len(raw) > _MAX_RECORD_BYTES or size + len(raw) > _MAX_HISTORY_BYTES:
+            if raw is None:
                 self._retry(db, claim.slot, now, claim.attempt)
+                return True
+            if len(raw) > _MAX_RECORD_BYTES or size + len(raw) > _MAX_HISTORY_BYTES:
+                self._finish(db, claim.slot, now, claim.attempt, "failed")
                 return True
             digest = _hash([tail, claim.slot, now, claim.attempt, raw])
             db.execute("INSERT INTO research VALUES (?,?,?,?,?)", (claim.slot, now, claim.attempt, raw, digest))
@@ -241,8 +288,22 @@ class ResearchScheduler(queue.Scheduler):
             return True
 
     def run_once(self):
-        self.tick()
-        claim = self.claim()
+        # Outside the admission window, a clean idle queue needs no write at all.
+        # Recheck time and maintenance needs inside the same read snapshot.
+        if self._now() % queue.HOUR >= queue.WINDOW:
+            with self._read_snapshot() as (db, watermark, replay):
+                now = self._now()
+                if now < watermark:
+                    _reject()
+                if now % queue.HOUR >= queue.WINDOW and not db.execute(
+                        "SELECT 1 FROM jobs WHERE status IN ('queued','running') "
+                        "OR ended<=? LIMIT 1", (now - self.config.retention_days * 86400,)).fetchone():
+                    return self._status_snapshot(db, watermark, replay, now)
+        # One admission/claim write transaction, not two full replays.
+        with self._research_tx() as (db, now, _):
+            self._maintain(db, now)
+            self._schedule(db, now)
+            claim = self._claim_ready(db, now)
         if claim is not None:
             self.complete(claim, succeeded=True)
         return self.status()
@@ -252,9 +313,8 @@ class ResearchScheduler(queue.Scheduler):
                 or before_slot is not None and (type(before_slot) is not int or before_slot < queue.HOUR
                                                 or before_slot > queue.MAX_TIME or before_slot % queue.HOUR)):
             _reject()
-        with self._tx() as (db, now):
-            self._maintain(db, now)
-            _, _, summaries, _ = self._replay(db, now)
+        with self._read_snapshot() as (db, now, replay):
+            _, _, summaries, _ = replay
             eligible = summaries if before_slot is None else [r for r in summaries if r["slot"] < before_slot]
             page = eligible[-limit:]
             return {"version": VERSION, "origin": "fixture", "total_records": len(summaries),
@@ -262,13 +322,15 @@ class ResearchScheduler(queue.Scheduler):
                     "risk_increase_authorized": False}
 
     def status(self):
-        with self._tx() as (db, now):
-            self._maintain(db, now)
-            _, tail, summaries, _ = self._replay(db, now)
-            counts = dict(db.execute("SELECT status,count(*) FROM jobs GROUP BY status"))
-            latest = summaries[-1] if summaries else None
-            return {"version": VERSION, "mode": "offline_fixture", "task": self._task,
-                    "jobs": {k: counts.get(k, 0) for k in ("queued", "running", "succeeded", "failed", "expired")},
-                    "total_records": len(summaries), "tail": tail, "capacity_exhausted": self._full(db),
-                    "latest": latest, "latest_fresh": latest is not None and now - latest["slot"] <= 4500,
-                    "risk_increase_authorized": False, "external_model_calls": 0, "real_orders": 0}
+        with self._read_snapshot() as (db, now, replay):
+            return self._status_snapshot(db, now, replay, self._now())
+
+    def _status_snapshot(self, db, watermark, replay, observed):
+        _, tail, summaries, _ = replay
+        counts = dict(db.execute("SELECT status,count(*) FROM jobs GROUP BY status"))
+        latest = summaries[-1] if summaries else None
+        return {"version": VERSION, "mode": "offline_fixture", "task": self._task,
+                "jobs": {k: counts.get(k, 0) for k in ("queued", "running", "succeeded", "failed", "expired")},
+                "total_records": len(summaries), "tail": tail, "capacity_exhausted": self._full(db),
+                "latest": latest, "latest_fresh": latest is not None and observed >= watermark and 0 <= observed - latest["slot"] <= 4500,
+                "risk_increase_authorized": False, "external_model_calls": 0, "real_orders": 0}

@@ -153,3 +153,17 @@ Accepted three non-blocking test enhancements, unchanged in the reviewed merge:
 - [ ] No true account/model/email/transaction action from this offline
   supervisor. Future real model budget/circuit and private notification outbox
   must be separately reviewed and authorized.
+
+## PR #9 first review remediation
+
+- [x] Reuse transaction-local semantic replay; combine admission/claim, avoid
+  clean idle writes, restrict research lease to 30–120s. Test 743-row ledger
+  with real monotonic elapsed time at the minimum lease.
+- [x] Existing-store open/history/status read-only at committed watermark;
+  no audit clock advancement or maintenance, including owner-read-only backup.
+- [x] Persist structurally valid nonpositive equity as permanent chain break;
+  no divide-by-zero, no re-anchor, exact single rounding.
+- [x] Treat deterministic record/capacity overflow as terminal failure.
+- [x] Add five regression groups and flat installation research CLI checks.
+- [ ] Production host throughput, clock/lease headroom under load, and
+  independent archival/checkpoint verification remain deployment gates.
