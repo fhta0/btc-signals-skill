@@ -32,6 +32,8 @@ MAX_PAGES = 8
 MAX_BODY = 2 * 1024 * 1024
 MAX_ROWS = 256
 MAX_CAPTURE_MS = 120_000
+VALUATION_AGE_MS = 5000
+CLOCK_SKEW_MS = 2000
 SCOPE = "okx_funding_trading_usd"
 _ERROR = "Private account reconciliation rejected operation"
 
@@ -70,6 +72,28 @@ def exchange_ms(value):
     if type(value) is not str or not re.fullmatch("[0-9]{13,15}", value):
         reject()
     return ms(int(value))
+
+
+def trading_update_ms(value):
+    # OKX uTime describes the last account change, not the GET response.
+    return None if value == "" else exchange_ms(value)
+
+
+def validate_capture_times(start, sampled, received, projection):
+    start, sampled, received = ms(start), ms(sampled), ms(received)
+    if not start <= sampled <= received <= start + MAX_CAPTURE_MS:
+        reject()
+    if not start - VALUATION_AGE_MS <= projection["valuation_ms"] <= sampled + CLOCK_SKEW_MS:
+        reject()
+    updated = projection["trading_ms"]
+    if updated is not None and updated > sampled + CLOCK_SKEW_MS:
+        reject()
+
+
+def current_valuation(start, sampled, projection):
+    # The small transport tolerance is not an attestation of current-hour equity.
+    slot_ms = start // (q.HOUR * 1000) * q.HOUR * 1000
+    return slot_ms <= projection["valuation_ms"] <= sampled
 
 
 def digits(value):
@@ -153,7 +177,7 @@ def project(valuation, balance, funding, positions):
     values = {k: number(val, signed=(k=="trading")) for k,val in breakdown.items()}
     total = number(v.get("totalBal"))
     trading = number(b.get("totalEq"))
-    return {"valuation_ms": exchange_ms(v.get("ts")), "trading_ms": exchange_ms(b.get("uTime")),
+    return {"valuation_ms": exchange_ms(v.get("ts")), "trading_ms": trading_update_ms(b.get("uTime")),
             "valuation": values, "all_accounts_total": total, "trading_equity": trading,
             "spot": _assets(b.get("details"), False), "funding": _assets(funding, True),
             "positions": _positions(positions)}
@@ -165,7 +189,7 @@ def validate_projection(p):
         reject()
     try:
         rebuilt = project([{"ts": str(p["valuation_ms"]), "details": p["valuation"], "totalBal": p["all_accounts_total"]}],
-                          [{"uTime": str(p["trading_ms"]), "totalEq": p["trading_equity"], "details": p["spot"]}],
+                          [{"uTime": "" if p["trading_ms"] is None else str(p["trading_ms"]), "totalEq": p["trading_equity"], "details": p["spot"]}],
                           p["funding"], p["positions"])
         if canonical(rebuilt) != canonical(p):
             reject()
@@ -176,7 +200,7 @@ def validate_projection(p):
 
 def equity(snapshot):
     values = snapshot["valuation"]
-    if abs(snapshot["valuation_ms"]-snapshot["trading_ms"])>5000:
+    if snapshot["trading_ms"] is None or abs(snapshot["valuation_ms"]-snapshot["trading_ms"])>VALUATION_AGE_MS:
         return None
     # Do not add spot or derivative notionals/P&L to the exchange equity.
     # Independent reported totals must agree, to a cent; never round NAV here.
@@ -197,12 +221,17 @@ def _bill(raw, source, key):
               "delta": number(raw.get("balChg")), "balance": number(raw.get("bal"))}
     if source == "trading":
         result.update(subtype=token(raw.get("subType"), "[0-9]{1,4}"),
-                      from_=token(raw.get("from"), "(?:|6|18)"), to=token(raw.get("to"), "(?:|6|18)"))
+                      from_=token(raw.get("from"), "(?:|[0-9]{1,4})"), to=token(raw.get("to"), "(?:|[0-9]{1,4})"))
     return result
+
+
+def bill_order(row):
+    return (row["ts"], row["source"], row.get("seq", 0), row["id"])
 
 
 def validate_bills(rows, lo, hi):
     seen = set()
+    seq = 0
     if type(rows) is not list or len(rows) > 2*LIMIT*MAX_PAGES:
         reject()
     for row in rows:
@@ -211,10 +240,13 @@ def validate_bills(rows, lo, hi):
         source = row.get("source")
         fields = {"id","source","ts","ccy","type","delta","balance"}
         if source == "trading":
-            fields |= {"subtype","from_","to"}
+            fields |= {"subtype","from_","to","seq"}
+            seq += 1
+            if type(row.get("seq")) is not int or row["seq"] != seq:
+                reject()
             token(row.get("subtype"), "[0-9]{1,4}")
-            token(row.get("from_"), "(?:|6|18)")
-            token(row.get("to"), "(?:|6|18)")
+            token(row.get("from_"), "(?:|[0-9]{1,4})")
+            token(row.get("to"), "(?:|[0-9]{1,4})")
         elif source != "funding":
             reject()
         if set(row) != fields or not lo < ms(row["ts"]) <= hi:
@@ -228,7 +260,7 @@ def validate_bills(rows, lo, hi):
         for k in ("delta","balance"):
             if number(row[k]) != row[k]:
                 reject()
-    if rows != sorted(rows, key=lambda r:(r["ts"], r["source"], r["id"])):
+    if rows != sorted(rows, key=bill_order):
         reject()
 
 
@@ -248,15 +280,15 @@ def cashflow(previous, current, bills, complete):
         for row in current[field]:
             end[source,row["ccy"]] = exact(row[amount])
     transfer_f, transfer_t = Counter(), Counter()
-    seen_time = set()
+    # Reject timestamp ties before replaying funding balances: HMAC sort
+    # order is arbitrary and must not affect the diagnostic.
+    funding_times = [(r["ccy"],r["ts"]) for r in bills if r["source"]=="funding"]
+    if len(funding_times)!=len(set(funding_times)):
+        return None,"ambiguous_bill_order"
     flow = Fraction(0)
     for r in bills:
         source, ccy, ts = r["source"],r["ccy"],r["ts"]
         k = source,ccy
-        # Ambiguous ordering for same currency and time cannot prove continuity.
-        if (k,ts) in seen_time:
-            return None, "ambiguous_bill_order"
-        seen_time.add((k,ts))
         delta = exact(r["delta"])
         balances[k] = balances.get(k,Fraction(0)) + delta
         if balances[k] != exact(r["balance"]):
@@ -305,9 +337,10 @@ class OKXReadOnly:
                 config = Config.from_env()
             except (ValueError, OSError):
                 raise ValueError(_ERROR) from None
-            if config.demo:
-                reject()
             self.origin = "okx"
+        # Neither real nor fixture mode accepts simulated-trading credentials.
+        if config.demo:
+            reject()
         self._config = config
         self._clock = clock or (lambda: time.time_ns() // 1_000_000)
         self._transport = transport if transport is not None else httpx.HTTPTransport(trust_env=False, retries=0)
@@ -352,8 +385,6 @@ class OKXReadOnly:
         ts=datetime.fromtimestamp(now/1000,timezone.utc).isoformat(timespec="milliseconds").replace("+00:00","Z")
         headers={"OK-ACCESS-KEY":conf.api_key,"OK-ACCESS-SIGN":signature(conf.secret_key,ts,path),
                  "OK-ACCESS-TIMESTAMP":ts,"OK-ACCESS-PASSPHRASE":conf.passphrase,"Accept":"application/json","Accept-Encoding":"identity"}
-        if conf.demo:
-            headers["x-simulated-trading"]="1"
         try:
             data=bytearray()
             import httpx
@@ -416,6 +447,12 @@ class OKXReadOnly:
                 if lo<bill["ts"]<=hi:
                     out.append(bill)
             if len(rows)<LIMIT or (times and times[-1]<=lo):
+                if source=="trading":
+                    # Descending integer billId was verified across every page.
+                    # Preserve only interval-local ascending rank, never raw IDs.
+                    out.reverse()
+                    for seq, bill in enumerate(out, 1):
+                        bill["seq"] = seq
                 return out
             if source=="trading":
                 cursor=str(ids[-1])
@@ -443,28 +480,25 @@ class OKXReadOnly:
             scope_tag=tag(key,self._config.host+":"+uid+":"+self.origin)
             self._verified=True
             p=project(self._get(VALUATION,{"ccy":"USD"}),self._get(BALANCE),self._get(FUNDING),self._get(POSITIONS))
-            # Timestamp skew is recorded; a stale observation cannot be attributed to this hour.
             observed=ms(p["valuation_ms"])
-            after=ms(self._clock())
-            if not start-5000<=observed<=after or not start-5000<=p["trading_ms"]<=after:
-                reject()
+            sampled=ms(self._clock())
+            validate_capture_times(start,sampled,sampled,p)
             complete=False
             bills=[]
             if previous_ms is not None:
                 lo=ms(previous_ms)
-                if lo<observed and observed-lo<=2*q.HOUR*1000:
+                if current_valuation(start,sampled,p) and lo<observed and observed-lo<=2*q.HOUR*1000:
                     try:
                         bills=self._pages("funding",lo,observed,key)+self._pages("trading",lo,observed,key)
-                        bills.sort(key=lambda r:(r["ts"],r["source"],r["id"]))
+                        bills.sort(key=bill_order)
                         validate_bills(bills,lo,observed)
                         complete=True
                     except ValueError:
                         bills=[]
             received=ms(self._clock())
-            if not start<=after<=received<=start+MAX_CAPTURE_MS:
-                reject()
+            validate_capture_times(start,sampled,received,p)
             return {"origin":self.origin,"scope":SCOPE,"scope_tag":scope_tag,"started_ms":start,
-                    "received_ms":received,"snapshot":p,"pagination_complete":complete,"bills":bills}
+                    "sampled_ms":sampled,"received_ms":received,"snapshot":p,"pagination_complete":complete,"bills":bills}
         except (ValueError,TypeError,KeyError,ArithmeticError):
             raise ValueError(_ERROR) from None
         finally:

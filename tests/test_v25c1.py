@@ -468,3 +468,211 @@ def test_reentrant_capture_refused():
         finally:
             adapter._capture_lock.release()
     assert not f.requests
+
+
+@pytest.mark.parametrize("updated", ["", "stale", "future_small"])
+def test_idle_or_clock_skew_snapshot_survives(state, updated):
+    f,store=state
+    ts={"":"", "stale":str(f.now-3*H*M), "future_small":str(f.now+2000)}[updated]
+    f.overrides[a.BALANCE]={"code":"0","data":[{"uTime":ts,"totalEq":"900",
+        "details":[{"ccy":"USD","cashBal":"900","eq":"900","eqUsd":"900"}]}]}
+    with f.adapter() as adapter:
+        report=store.capture_hour(adapter)
+    assert report["equity_usd"] is None and report["nav_reason"]=="equity_mismatch"
+    assert not report["risk_increase_authorized"]
+    saved=store.history()["records"][0]["snapshot"]
+    assert saved["trading_ms"]==(int(ts) if ts else None)
+
+
+@pytest.mark.parametrize("offset",[-500,-5000,2000])
+def test_valuation_cache_and_small_future_skew_saved_without_proof(state,offset):
+    f,store=state
+    f.overrides[a.VALUATION]={"code":"0","data":[{"ts":str(f.now+offset),
+        "totalBal":"1000","details":{"funding":"100","trading":"900"}}]}
+    with f.adapter() as adapter:
+        report=store.capture_hour(adapter)
+    assert report["nav_reason"]=="valuation_boundary_unverified"
+    assert report["equity_usd"] is None and not report["pagination_complete"]
+    assert store.history()["records"][0]["snapshot"]["valuation_ms"]==f.now+offset
+
+
+def test_timestamp_limits_and_replay_agree():
+    f=Fixture()
+    with f.adapter() as adapter:
+        capture=adapter.capture(key=KEY)
+    for field,offset in (("trading_ms",2001),("valuation_ms",2001),("valuation_ms",-5001)):
+        mutated=deepcopy(capture)
+        mutated["snapshot"][field]=f.now+offset
+        with pytest.raises(ValueError):
+            l._derive(mutated,START,None,None)
+    mutated=deepcopy(capture)
+    mutated["sampled_ms"]=f.now+1
+    with pytest.raises(ValueError):
+        l._derive(mutated,START,None,None)
+
+
+def test_current_hour_stale_trade_second_snapshot(state):
+    f,store=state
+    with f.adapter() as adapter:
+        store.capture_hour(adapter)
+        f.now+=H*M
+        f.overrides[a.BALANCE]={"code":"0","data":[{"uTime":str(f.now-H*M),"totalEq":"900",
+            "details":[{"ccy":"USD","cashBal":"900","eq":"900","eqUsd":"900"}]}]}
+        report=store.capture_hour(adapter)
+    assert report["pagination_complete"] and report["nav"] is None
+    assert store.history()["total_records"]==2
+
+
+def test_demo_refused_before_transport(monkeypatch):
+    from dataclasses import replace
+    monkeypatch.setenv("OKX_ADVISOR_V25C_READONLY","1")
+    for k,v in (("OKX_API_KEY","DUMMY"),("OKX_API_SECRET","DUMMY"),("OKX_API_PASSPHRASE","DUMMY"),
+                ("OKX_API_HOST","www.okx.com"),("OKX_DEMO","1")):
+        monkeypatch.setenv(k,v)
+    monkeypatch.setattr(httpx,"HTTPTransport",lambda **kw:pytest.fail("network construction"))
+    with pytest.raises(ValueError,match=a._ERROR):
+        a.OKXReadOnly(allow_private=True)
+    f=Fixture()
+    with pytest.raises(ValueError,match=a._ERROR):
+        a.OKXReadOnly(config=replace(CONF,demo=True),transport=httpx.MockTransport(f.handle))
+    assert not f.requests
+
+
+@pytest.mark.parametrize("empty",[True,False])
+def test_watermark_rollback_before_network_or_dedup(state,empty):
+    f,store=state
+    with f.adapter() as adapter:
+        if not empty:
+            store.capture_hour(adapter)
+        # Simulate clock advancing at write-lock acquisition then rolling back;
+        # for empty store this is the initialization watermark.
+        with closing(sqlite3.connect(store.path)) as db:
+            db.execute("UPDATE meta SET last_clock=? WHERE id=1",(START+2,))
+            db.commit()
+        f.now=(START+1)*M
+        before=len(f.requests)
+        raw=store.path.read_bytes()
+        with pytest.raises(ValueError):
+            store.capture_hour(adapter)
+        assert len(f.requests)==before and store.path.read_bytes()==raw
+        assert store.history()["total_records"]==(0 if empty else 1)
+
+
+def test_funding_full_page_same_timestamp_no_progress(monkeypatch):
+    monkeypatch.setattr(a,"LIMIT",2)
+    f=Fixture()
+    f.funding_bills=[bill("funding",3,f.now,"1",1,103),bill("funding",2,f.now,"1",1,102),
+                     bill("funding",1,f.now-1000,"1",1,101)]
+    with f.adapter() as adapter:
+        result=adapter.capture(key=KEY,previous_ms=f.now-H*M)
+    assert not result["pagination_complete"] and not result["bills"]
+    assert sum(r.url.path==a.FUNDING_BILLS for r in f.requests)==2
+
+
+@pytest.mark.parametrize("invalid_cursor",[False,True])
+def test_trading_same_millisecond_numeric_cursor_and_replay(state,monkeypatch,invalid_cursor):
+    monkeypatch.setattr(a,"LIMIT",1)
+    f,store=state
+    with f.adapter() as adapter:
+        store.capture_hour(adapter)
+        f.now+=H*M
+        f.trading=903
+        f.trading_bills=[bill("trading",1000,f.now,"2",2,903),bill("trading",999,f.now,"2",1,901)]
+        if invalid_cursor:
+            f.overrides[a.TRADING_BILLS]={"code":"0","data":f.trading_bills[:1]}
+        report=store.capture_hour(adapter)
+    assert report["pagination_complete"] is not invalid_cursor
+    if invalid_cursor:
+        assert report["nav"] is None
+    else:
+        assert report["nav"]=="1.003" and report["flow_verified"]
+        with store._read() as (_,(salt,_,rows,_,_)):
+            bills=rows[-1]["capture"]["bills"]
+        assert [r["seq"] for r in bills]==[1,2]
+        assert [r["balance"] for r in bills]==["901","903"]
+        assert [r["id"] for r in bills]==[a.tag(salt,"trading:999"),a.tag(salt,"trading:1000")]
+        bad=deepcopy(bills)
+        bad[1]["seq"]=1
+        with pytest.raises(ValueError):
+            a.validate_bills(bad,f.now-H*M,f.now)
+
+
+def test_unknown_transfer_scope_retains_pagination(state):
+    f,store=state
+    with f.adapter() as adapter:
+        store.capture_hour(adapter)
+        f.now+=H*M
+        f.trading+=10
+        f.trading_bills=[bill("trading",1,f.now,"1",10,910,subType="11",**{"from":"99","to":"18"})]
+        report=store.capture_hour(adapter)
+    assert report["pagination_complete"] and report["cashflow_reason"]=="unknown_transfer_scope"
+    assert report["nav"] is None
+
+
+def test_transfer_timestamp_offset_remains_unmatched(state):
+    f,store=state
+    with f.adapter() as adapter:
+        store.capture_hour(adapter)
+        f.now+=H*M
+        f.funding-=10
+        f.trading+=10
+        f.funding_bills=[bill("funding",1,f.now-1,"131",-10,90)]
+        f.trading_bills=[bill("trading",10,f.now,"1",10,910,subType="11",**{"from":"6","to":"18"})]
+        report=store.capture_hour(adapter)
+    assert report["pagination_complete"] and report["cashflow_reason"]=="unmatched_transfer"
+
+
+def test_zero_balance_omission_after_withdrawal(state):
+    f,store=state
+    with f.adapter() as adapter:
+        store.capture_hour(adapter)
+        f.now+=H*M
+        f.funding=0
+        f.funding_bills=[bill("funding",1,f.now,"2",-100,0)]
+        report=store.capture_hour(adapter)
+    assert report["candidate_external_flow_usd"]=="-100" and report["nav"]=="1"
+    assert store.history()["records"][-1]["snapshot"]["funding"]==[]
+
+
+def test_funding_same_millisecond_still_ambiguous(state):
+    f,store=state
+    with f.adapter() as adapter:
+        store.capture_hour(adapter)
+        f.now+=H*M
+        f.funding+=2
+        f.funding_bills=[bill("funding",2,f.now,"1",1,102),bill("funding",1,f.now,"1",1,101)]
+        report=store.capture_hour(adapter)
+    assert report["pagination_complete"] and report["cashflow_reason"]=="ambiguous_bill_order"
+    assert report["nav"] is None
+
+
+@pytest.mark.parametrize("kind",["gzip","deadline"])
+def test_response_encoding_and_midstream_deadline(monkeypatch,kind):
+    f=Fixture()
+    monotonic=[0]
+    monkeypatch.setattr(a.time,"monotonic",lambda:monotonic[0])
+    class Stream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"x"*8192
+            monotonic[0]=a.MAX_CAPTURE_MS/1000+1
+            yield b"x"*8192
+    if kind=="gzip":
+        f.overrides[a.CONFIG]=lambda req:httpx.Response(200,headers={"Content-Encoding":"gzip"},stream=Stream())
+    else:
+        f.overrides[a.CONFIG]=lambda req:httpx.Response(200,stream=Stream())
+    with f.adapter() as adapter,pytest.raises(ValueError,match=a._ERROR):
+        adapter.capture(key=KEY)
+    assert [r.url.path for r in f.requests]==[a.CONFIG]
+    if kind=="deadline":
+        assert monotonic[0]>a.MAX_CAPTURE_MS/1000
+
+
+def test_missing_database_readonly_no_creation(tmp_path):
+    private=tmp_path/"private"
+    private.mkdir(mode=0o700)
+    cfg=private/q.CONFIG_NAME
+    cfg.write_text("{}",encoding="utf-8")
+    cfg.chmod(0o600)
+    with pytest.raises(ValueError):
+        l.AccountLedger(private)
+    assert sorted(p.name for p in private.iterdir())==[q.CONFIG_NAME]

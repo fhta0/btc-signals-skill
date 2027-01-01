@@ -187,3 +187,19 @@ Accepted three non-blocking test enhancements, unchanged in the reviewed merge:
   Real NAV remains unknown until these gates are satisfied. Do not infer USD from USDT.
 - [ ] Production timer authorization, backup/restore, independent checkpoints,
   retained account scope, capacity/rotation and operational throughput.
+
+## PR #10 first review remediation
+
+- [x] M-1: separate account last-change time and local receipt times; shared
+  bounded skew validation, preserve bounded pre-slot/future observations as
+  unknown, accept old/empty uTime, keep strict proof boundaries.
+- [x] L-1: propagate committed clock watermark; reject rollback before
+  authentication and idempotent return.
+- [x] L-2: retain interval-local trading sequence after numeric cursor
+  validation; distinguish unknown transfer codes from pagination failures.
+- [x] N-2: reject demo configuration in both modes, remove dead header branch.
+- [x] Six suggested test groups plus timestamp, scope and replay regressions.
+- [ ] N-1 / L-2 calibration: separately authorized read-only samples to measure
+  valuation disagreement and cross-ledger transfer timestamp offsets; assess
+  bounded absolute/relative equity tolerance and uniquely matched transfer legs.
+  Current cent tolerance and exact pairing unchanged; no live NAV attestation.

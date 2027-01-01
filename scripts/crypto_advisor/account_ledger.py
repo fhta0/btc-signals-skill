@@ -11,7 +11,7 @@ from . import account_readonly as a
 from .contracts import canonical
 from .portfolio_fixture import _display
 
-VERSION="2.5c1.0"
+VERSION="2.5c1.1"
 DB_NAME="account-research.sqlite3"
 _LIMIT=744
 _BYTES=10_000_000
@@ -30,20 +30,19 @@ def _digest(value):
 
 
 def _validated(capture, slot, prior):
-    if type(capture) is not dict or set(capture)!={"origin","scope","scope_tag","started_ms","received_ms","snapshot","pagination_complete","bills"}:
+    if type(capture) is not dict or set(capture)!={"origin","scope","scope_tag","started_ms","sampled_ms","received_ms","snapshot","pagination_complete","bills"}:
         a.reject()
     if capture["origin"] not in ("okx","fixture") or capture["scope"]!=a.SCOPE:
         a.reject()
     a.token(capture["scope_tag"],"[0-9a-f]{64}")
-    start,received=a.ms(capture["started_ms"]),a.ms(capture["received_ms"])
+    start,sampled,received=(a.ms(capture[k]) for k in ("started_ms","sampled_ms","received_ms"))
     p=a.validate_projection(capture["snapshot"])
     observed=p["valuation_ms"]
-    if not slot*1000<=start<=received<(slot+q.WINDOW)*1000 or received-start>a.MAX_CAPTURE_MS:
+    if not slot*1000<=start<=received<(slot+q.WINDOW)*1000:
         a.reject()
-    if not slot*1000<=observed<=received or not start-5000<=observed or not start-5000<=p["trading_ms"]<=received:
-        a.reject()
+    a.validate_capture_times(start,sampled,received,p)
     flag=capture["pagination_complete"]
-    if type(flag) is not bool or (not flag and capture["bills"]!=[]):
+    if type(flag) is not bool or (not flag and capture["bills"]!=[]) or (flag and not a.current_valuation(start,sampled,p)):
         a.reject()
     if prior is None:
         if flag or capture["bills"]!=[]:
@@ -53,13 +52,16 @@ def _validated(capture, slot, prior):
         if capture["scope_tag"]!=prev["scope_tag"] or capture["origin"]!=prev["origin"] or capture["started_ms"]<prev["received_ms"] or observed<=prev["snapshot"]["valuation_ms"]:
             a.reject()
         if flag:
+            if observed-prev["snapshot"]["valuation_ms"]>2*q.HOUR*1000:
+                a.reject()
             a.validate_bills(capture["bills"],prev["snapshot"]["valuation_ms"],observed)
     return p
 
 
 def _derive(capture,slot,prior,chain):
     p=_validated(capture,slot,prior)
-    eq=a.equity(p)
+    current=a.current_valuation(capture["started_ms"],capture["sampled_ms"],p)
+    eq=a.equity(p) if current and (p["trading_ms"] is None or p["trading_ms"]<=capture["sampled_ms"]) else None
     pnl={}
     gross=Fraction(0)
     for r in p["positions"]:
@@ -73,7 +75,9 @@ def _derive(capture,slot,prior,chain):
     nav=peak=maximum=drawdown=None
     reason="anchor_no_prior"
     verified=False
-    if eq is None:
+    if not current:
+        reason="valuation_boundary_unverified"
+    elif eq is None:
         reason="equity_mismatch"
     elif eq<=0:
         reason="nonpositive_equity"
@@ -176,7 +180,7 @@ class AccountLedger(q.Scheduler):
                 row=db.execute("SELECT last_clock FROM meta WHERE id=1").fetchone()
                 if row is None or type(row[0]) is not int or not 0<=row[0]<=q.MAX_TIME-q.HOUR:
                     a.reject()
-                yield self._validate(db,row[0])
+                yield row[0], self._validate(db,row[0])
                 self._paths()
         except (OSError,sqlite3.Error):
             raise ValueError(a._ERROR) from None
@@ -194,7 +198,9 @@ class AccountLedger(q.Scheduler):
         slot=now//q.HOUR*q.HOUR
         if now>=slot+q.WINDOW:
             a.reject()
-        with self._read() as (salt,tail,rows,_,size):
+        with self._read() as (watermark,(salt,tail,rows,_,size)):
+            if now<watermark:
+                a.reject()
             if rows and (rows[-1]["capture"]["origin"]!=adapter.origin or now<rows[-1]["capture"]["received_ms"]//1000):
                 a.reject()
             if rows and rows[-1]["slot"]==slot:
@@ -222,7 +228,7 @@ class AccountLedger(q.Scheduler):
     def history(self,limit=24):
         if type(limit) is not int or not 1<=limit<=24:
             a.reject()
-        with self._read() as (_,_,rows,_,_):
+        with self._read() as (_,(_,_,rows,_,_)):
             # No salt, account tag, bill IDs, raw payload or credentials in output.
             return {"version":VERSION,"total_records":len(rows),
                     "records":[{"report":r["report"],"snapshot":r["capture"]["snapshot"]} for r in rows[-limit:]],
