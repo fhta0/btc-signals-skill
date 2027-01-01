@@ -346,7 +346,7 @@ def test_lifecycle_boundaries(candidate,bad,expected):
     if bad=="old_revocation": available=issued-1; rev_expires=available+r.MAX_REVOCATION_AGE
     elif bad=="revocation_long": rev_expires+=1
     elif bad=="cert_long": expires+=1
-    elif bad=="early_issue": issued=T-1
+    elif bad=="early_issue": issued=T-1; expires=T+1000
     elif bad=="cert_last_ms":
         now=expires-1; available=now; rev_expires=now+1
     elif bad=="revocation_last_ms": now=rev_expires-1
@@ -368,3 +368,30 @@ def test_recursionerror_boundary(candidate,monkeypatch):
     def bad(*a,**kw): raise RecursionError("fixture")
     monkeypatch.setattr(r,"_digest",bad)
     _status(args,"blocked")
+
+
+def test_equal_millisecond_venue_order(candidate):
+    args,_=candidate
+    k=q._parse("kraken_spot","USDT",{"error":[],"result":{"USDTZUSD":[
+        _kraken(Decimal(T//1000)-Decimal("0.0002"),"0.98",1),
+        _kraken(Decimal(T//1000)-Decimal("0.0001"),"1",2)],"last":"1"}})
+    g=q._parse("gemini_spot","USDT",[_trade(T,"1",2),_trade(T,"0.98",1)])
+    assert k==g==[("0.98",T),("1",T)]
+    batch=args["quote_batch"]
+    batch["quotes"]=[row for row in batch["quotes"] if row["pair"]!="USDT-USD"]
+    for source,window in zip(q.SOURCES,(k,g)):
+        batch["quotes"].extend(dict(origin="fixture",source=source,pair="USDT-USD",price=p,
+                                    observed_ms=t,received_ms=T) for p,t in window)
+    assert q.quote_report(batch,valuation_ms=T)["stablecoins"]["USDT"]=="normal"
+
+
+def test_prior_protocol_envelope_blocked(candidate):
+    args,keys=candidate
+    _edit(args,keys,"inventory",version="2.5d1.0")
+    _rebind(args,keys)
+    _status(args,"blocked")
+
+
+def test_explicit_null_broken_rejected():
+    with pytest.raises(ValueError):
+        q._parse("gemini_spot","USDT",[_trade(T,broken=None)])

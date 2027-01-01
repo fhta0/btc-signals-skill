@@ -333,3 +333,14 @@ OKX config mode/permission verification, role-separated signed inventory,
 reconciliation and ground-truth manifests, expiring and revocable candidate
 evidence. No real NAV, no new private endpoints, no automated execution.
 See [V2.5d-1 design](docs/v2.5d1-readonly-readiness.md).
+
+
+### V2.5d-2 independent evidence validation (candidate only)
+
+Explicitly gated local comparison of normalized master/subaccount inventories,
+gross assets, liabilities, collateral, settlement and cash-flow evidence
+against separately signed reference statements and an independent roster.
+Private bounded append-only journal replays signed evidence and monotonic
+revocations under an externally retained checkpoint. No new private network
+calls, no live certification, no production reconciliation relaxation.
+See [V2.5d-2 design](docs/v2.5d2-evidence-validation.md).

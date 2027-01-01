@@ -318,3 +318,18 @@ Accepted three non-blocking test enhancements, unchanged in the reviewed merge:
   verification; persistent monotonic issuer revocation watermarks and latest
   trustworthy revocation distribution. Signed sequence alone cannot prevent
   rollback across calls. No certified production NAV or policy relaxation.
+
+
+## PR #13 second review (merged 92f38ecd; reviewed c2baac6c)
+
+- [x] Nit: reject explicit null/non-boolean Gemini broken marker.
+- [x] Regression: same-millisecond trade ordering/selection across source normalization.
+- [x] Regression: reject the old signed protocol version.
+- [x] Regression: reject explicit null broken marker.
+- [x] V2.5d-2: persistent monotonic revocation sequence and issuer scope,
+  append-only candidate evidence, independent latest chain-head checkpoint.
+- [ ] Authorized private acceptance: confirm raw export pagination, actual
+  independent roster and reference custody, true labels, full product and
+  nonstablecoin price coverage. Provision independent durable checkpoint
+  custody and latest revocation distribution; test recovery procedures before
+  deployment. No actual live certificate or production NAV authorization.
