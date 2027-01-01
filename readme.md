@@ -347,3 +347,13 @@ position mode, and stores journal time in milliseconds; prior seconds journals
 are rejected. No new private network
 calls, no live certification, no production reconciliation relaxation.
 See [V2.5d-2 design](docs/v2.5d2-evidence-validation.md).
+
+
+### V2.5d-3 controlled collection and hourly shadow acceptance (offline)
+
+Read-only raw bill-page commitments and independent replay, account-specific
+configuration and nonstable USD price evidence, separate checkpoint custody and
+recovery verification, and contiguous hourly shadow acceptance. All new gates
+are disabled by default. No automatic external backups, live independent source
+provisioning, scheduler activation or production NAV authorization. See
+[V2.5d-3 design and limitations](docs/v2.5d3-shadow-acceptance.md).

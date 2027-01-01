@@ -125,10 +125,21 @@ def _account(row,valuation,bands,from_ms):
     zero=(Fraction(0),Fraction(0))
     spot={x["ccy"]:x for x in p["spot"]}
     for ccy in set(spot)|set(assets)|set(debt):
-        net=assets.get(ccy,zero)[1]-debt.get(ccy,zero)[1]
+        u_a,usd_a=assets.get(ccy,zero); u_d,usd_d=debt.get(ccy,zero)
+        if ccy in assets and ccy in debt:
+            if abs(usd_a*u_d-usd_d*u_a)>CENT*(u_a+u_d): a.reject()
+            if ccy in bands:
+                mark_a=_positive(next(x["market_usd"] for x in dims["trading"] if x["ccy"]==ccy))
+                mark_d=_positive(next(x["market_usd"] for x in dims["liabilities"] if x["ccy"]==ccy))
+                if abs(mark_a*u_d-mark_d*u_a)>CENT*(u_a+u_d): a.reject()
+        net=usd_a-usd_d
         if ccy not in spot:
             a.reject()
-        _close(net,_decimal(spot[ccy]["eqUsd"],signed=True))
+        reported=_decimal(spot[ccy]["eqUsd"],signed=True)
+        units=u_a-u_d
+        if (units==0 and abs(reported)>CENT or units>0 and reported<-CENT or units<0 and reported>CENT
+                or units==0 and abs(net)>CENT or units>0 and net<-CENT or units<0 and net>CENT): a.reject()
+        _close(net,reported)
         # The normalized scope supports gross trading units minus explicit debt;
         # unexplained derivatives/nonpure balance differences remain blocked.
         if assets.get(ccy,zero)[0]-debt.get(ccy,zero)[0]!=_decimal(spot[ccy]["eq"],signed=True):
@@ -202,6 +213,10 @@ def dimension_manifest(primary, quote_batch):
                 if "market_usd" in value: _positive(value["market_usd"])
         for flow in dims["cash_flows"]:
             _decimal(flow["amount"],signed=True); _decimal(flow["usd"],signed=True)
+        for position in dims["positions"]:
+            for field in ("pos","notionalUsd","upl"):
+                _decimal(position[field],signed=True)
+            _positive(position["markPx"])
     for d in DIMENSIONS:
         data=[{"scope_tag":x["scope_tag"],"rows":x["dimensions"][d]} for x in primary["accounts"]]
         out[d]={"status":"complete" if any(x["rows"] for x in data) else "verified_empty",

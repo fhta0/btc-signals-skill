@@ -355,3 +355,39 @@ Accepted three non-blocking test enhancements, unchanged in the reviewed merge:
   nonstable price evidence and checkpoint custody remain unverified.
   Old journals have no automatic migration or authorization; never reset a
   revocation lineage as continuation. Production NAV hard denial unchanged.
+
+## PR #14 second review (merged 6a4d9769)
+
+- [x] Low risk: same-currency gross asset/liability and net direction
+  consistency, including stablecoin independent market valuation.
+- [x] Low risk: validate position decimal fields before signing.
+- [x] Regression: same-currency gross/debt and net-direction boundaries;
+  pre-sign noncanonical stablecoin market_usd and cash_flows.usd rejection.
+- [x] Regression: exercise actual 128-row dimension capacity and 129-row rejection.
+- [x] V2.5d-3 offline raw pagination replay, configuration and nonstable
+  price attestations, separate checkpoint ledger/recovery and hourly acceptance.
+- [ ] Authorized independent real exports, live nonstable sources, external
+  backup custody, real hourly execution and unsupported cashflow patterns:
+  not yet operationally validated. NAV remains hard-denied.
+
+## PR #15 first review (9f6f6e0e)
+
+- [x] Medium: capture receipt <= primary availability <= signed inventory
+  availability <= cutoff; 60s freshness unchanged.
+- [x] Low: mutual journal/vault file and sidecar exclusion before create/open
+  and on path revalidation; check file identity after BEGIN.
+- [x] Low: document nonstable price coverage/agreement-only semantics and
+  private acceptance plan; real independent USD valuation and book price
+  reasonableness gate remain prerequisites to a real shadow certification.
+- [x] Regression: nonempty USD cashflow and unsupported/mismatched
+  cross-account cases, OKX-shaped gates/clock without network, active
+  revocation, fork and exact hour/price/size capacities.
+- [ ] Independent V2.2c maintenance: investigate Windows budget contention
+  (SQLite 1s lock wait and two write transactions per reservation). Consider
+  bounded 10s wait or read-only reopen validation; add thread/process
+  contention regressions while preserving strict budget and failure-closed
+  behavior. No change to budget code or model-call gate in PR #15.
+- [ ] Private rollout (after merge and separate opt-in): source/role
+  provisioning, independent price reasonableness and externally held
+  checkpoint recovery, 2 then 24 hourly observations, model evaluation
+  and separately authorized email. Do not claim live certification yet.

@@ -17,6 +17,7 @@ from .contracts import canonical
 from .evidence_validation import consent, verify_package, VERSION, MAX_PACKAGE
 
 DB_NAME="certification-evidence.sqlite3"
+CHECKPOINT_DB_NAME="shadow-checkpoint.sqlite3"
 MAX_EVENTS=128
 MAX_BYTES=8_000_000
 _EXTRA=(
@@ -25,6 +26,16 @@ _EXTRA=(
     """CREATE TABLE evidence_events (seq INTEGER PRIMARY KEY CHECK(seq>0), payload TEXT NOT NULL,
         digest TEXT NOT NULL CHECK(length(digest)=64)) STRICT""",
 )
+
+
+def _reject_peer_database(directory, name):
+    """Refuse any peer entry, including dangling links and SQLite sidecars."""
+    for suffix in ("","-journal","-wal","-shm"):
+        try:
+            (directory / (name+suffix)).lstat()
+        except FileNotFoundError:
+            continue
+        a.reject()
 
 
 def _pin(scope_tag,origin,trust):
@@ -67,6 +78,14 @@ class EvidenceJournal(q.Scheduler):
         # Scheduler's queue methods remain disabled; only its file/transaction
         # machinery is reused. Never truncate timestamp precision to seconds.
         super().__init__(directory,create=create,clock=clock if clock is not None else lambda:time.time_ns()//1_000_000)
+
+    def _validate_config(self):
+        # Scheduler calls this before creating or opening its database.
+        _reject_peer_database(self.directory,CHECKPOINT_DB_NAME)
+
+    def _paths(self):
+        super()._paths()
+        _reject_peer_database(self.directory,CHECKPOINT_DB_NAME)
 
     def _now(self):
         return a.ms(self._clock())
@@ -132,7 +151,7 @@ class EvidenceJournal(q.Scheduler):
         return tail,latest,records,count,size
 
     @contextmanager
-    def _read(self):
+    def _read(self, *, include_history=False):
         self._guard()
         try:
             self._paths()
@@ -144,7 +163,13 @@ class EvidenceJournal(q.Scheduler):
                 db.execute("BEGIN")
                 self._paths()
                 now=self._now()
-                yield now,self._validate(db,now)
+                result=self._validate(db,now)
+                if include_history:
+                    events=[(digest,json.loads(raw,object_pairs_hook=q._unique_pairs)) for digest,raw in
+                            db.execute("SELECT digest,payload FROM evidence_events ORDER BY seq")]
+                    yield now,result,events
+                else:
+                    yield now,result
                 self._paths()
         except (OSError,sqlite3.Error):
             raise ValueError(a._ERROR) from None
