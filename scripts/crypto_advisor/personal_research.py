@@ -97,11 +97,16 @@ def _account(row, chain, cutoff, scopes):
         ratio=gross/eq
         exposure=("none" if not gross else "below_equity" if ratio<1
                   else "one_to_two" if ratio<2 else "two_or_more")
-    # Equity concentration is NOT spot concentration; negative components and
-    # derivative collateral mean this is only positive trading-equity mix.
-    positives=[exact(x["eqUsd"]) for x in p["spot"] if exact(x["eqUsd"])>0]
-    concentration=("unknown" if not current or eq is None or eq<=0 or not positives else
-                   "above_half" if max(positives)*2>sum(positives) else "at_most_half")
+    # Local partial concentration indicator, NOT portfolio or pure spot
+    # concentration. Exclude USD from the risk-asset numerator (not from
+    # total positive trading equity), and avoid both tiny trading subaccounts
+    # and offsetting liabilities inflating a single positive component.
+    positives=[(x["ccy"],exact(x["eqUsd"])) for x in p["spot"] if exact(x["eqUsd"])>0]
+    concentration="unknown"
+    if current and eq is not None and eq>0:
+        denominator=max(eq,sum((value for _,value in positives),Fraction(0)))
+        largest_non_usd=max((value for ccy,value in positives if ccy!="USD"),default=Fraction(0))
+        concentration="above_half" if 2*largest_non_usd>denominator else "at_most_half"
     drawdown=maximum_drawdown="unknown"
     # Use exact internally replayed chain, not rounded display. Track both
     # current and historical maximum; a recovery does not erase a breach.
@@ -150,7 +155,7 @@ def _public_model(ledger, valid, mode, *, policy, adapter, budget, allow_paid_pu
             _reject()
     elif adapter is not None or budget is not None or policy.allow_external:
         _reject()
-    result={"status":"not_run","kind":"disabled","stages":0,"unresolved":True,"external_model_calls":0,
+    result={"status":"not_run","kind":"disabled","stages":0,"unresolved":False,"external_model_calls":0,
             "input_tokens":0,"output_tokens":0,"reserved_cost_usd":"0",
             "run_budget_usd":"0","max_planned_reservation_usd":"0",
             "thesis":None,"challenge":None,"scenarios":None,"cited_public_envelopes":0,
@@ -163,7 +168,9 @@ def _public_model(ledger, valid, mode, *, policy, adapter, budget, allow_paid_pu
     # and explicit provider/budget configuration. No account projection or ID.
     out=run_agents(ledger,mode=mode,adapter=adapter,policy=policy,budget=budget)
     stages=out["stages"]
-    unresolved=(out["decision_status"]!="research_only" or
+    # Semantic disagreement is meaningful only for a completed, validated
+    # pipeline. Execution/validation failure is a separate hard data gate.
+    unresolved=(out["decision_status"]=="research_only" and
                 any(s.get("output",{}).get("unresolved",False) for s in stages))
     final=stages[-1].get("output",{}) if stages and out["decision_status"]=="research_only" else {}
     with localcontext() as ctx:
@@ -192,11 +199,14 @@ def _fuse(account, market, model, valid, mode):
     if account["drawdown"] in ("warning","critical","breach"): concerns.append("drawdown_alert")
     if account["maximum_drawdown"]=="breach": concerns.append("historical_drawdown_breach")
     if account["gross_contract_exposure"] in ("unknown","two_or_more"): concerns.append("exposure_review")
+    if model["kind"]!="disabled" and model["status"]!="research_only":
+        concerns.append("model_execution_incomplete")
     caution=[]
     if market["conflicting_frames"]: caution.append("timeframe_conflict")
     if market["funding_pressure"]=="elevated": caution.append("funding_cost_uncertainty")
     if account["positive_trading_equity_concentration"]=="above_half": caution.append("concentration_review")
-    if model["unresolved"] and model["kind"]!="disabled": caution.append("model_disagreement_or_failure")
+    if model["kind"]!="disabled" and model["status"]=="research_only" and model["unresolved"]:
+        caution.append("model_disagreement")
     if ((model["thesis"]=="trend_continuation" and market["regime"] in ("mixed","range_or_uncertain"))
             or (model["thesis"]=="range_bound" and market["regime"] in ("upward","downward"))):
         caution.append("model_rule_disagreement")
@@ -204,7 +214,7 @@ def _fuse(account, market, model, valid, mode):
     # All modes retain the same hard data/risk gate. Single is a blinded
     # baseline without extra counterargument; never authorizes risk increase.
     status="wait_for_data" if any(x in concerns for x in ("market_data_incomplete","account_stale",
-            "holding_coverage_incomplete","equity_unverified","nav_or_flow_unknown")) else (
+            "holding_coverage_incomplete","equity_unverified","nav_or_flow_unknown","model_execution_incomplete")) else (
             "risk_review" if concerns else "research_only")
     strategy={"hypothesis":market["regime"],"horizon_hours":4,
               "alternatives":["trend_continuation","range_bound","trend_reversal"],
@@ -227,7 +237,8 @@ def research_archive(store, ledger, *, allow_local_archive=False, mode="team",
     explicit, and permits only a predeclared public ledger via existing adapter.
     No IO under the archive read transaction after projecting the account.
     """
-    if type(mode) is not str or mode not in ("single","team"):
+    if (type(mode) is not str or mode not in ("single","team")
+            or type(allow_paid_public_model) is not bool):
         _reject()
     market,scopes,valid=_market(ledger)
     cutoff=_cutoff_ms(market)

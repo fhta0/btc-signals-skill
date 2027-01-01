@@ -1,13 +1,13 @@
 """Offline/local calibration diagnostics; never modifies reconciliation rules."""
 from collections import Counter, defaultdict
 from bisect import bisect_left,bisect_right
-from fractions import Fraction
 
 from .account_readonly import exact,current_valuation,VALUATION_AGE_MS
 from .personal_research import _archive,_reject,VERSION
 
 # Diagnostic bins only, not proposed production thresholds.
 WINDOWS=(0,10,100,500,2000)
+_TRANSFER_FIELDS=("unique_candidate_pairs","ambiguous_funding_legs","ambiguous_trading_legs","unmatched_legs")
 
 
 def _hist(value, bounds):
@@ -28,7 +28,7 @@ def _transfer_counts(bills,window):
             (r["from_"],r["to"],r["subtype"])==("6","18","11") and d>0 or
             (r["from_"],r["to"],r["subtype"])==("18","6","12") and d<0):
             trading[r["ccy"],-d].append(r["ts"])
-    unique=ambiguous=unmatched=0
+    unique=ambiguous_funding=ambiguous_trading=unmatched=0
     for key in funding.keys()|trading.keys():
         fs=sorted(funding[key]); ts=sorted(trading[key])
         for a in fs:
@@ -38,11 +38,18 @@ def _transfer_counts(bills,window):
             elif hi-lo==1 and bisect_right(fs,ts[lo]+window)-bisect_left(fs,ts[lo]-window)==1:
                 unique+=1
             else:
-                ambiguous+=1
-        # Include unmatched trading legs; ambiguous trading legs counted via
-        # funding candidates, not mistaken for uniquely reconciled transfers.
-        unmatched+=sum(bisect_left(fs,t-window)==bisect_right(fs,t+window) for t in ts)
-    return {"unique_candidate_pairs":unique,"ambiguous_funding_legs":ambiguous,"unmatched_legs":unmatched}
+                ambiguous_funding+=1
+        # Classify each trading leg symmetrically. A mutual degree-one pair
+        # was counted once on the funding side; every other non-isolated
+        # trading leg is ambiguous. No greedy matching or cross-window state.
+        for t in ts:
+            lo,hi=bisect_left(fs,t-window),bisect_right(fs,t+window)
+            if hi==lo:
+                unmatched+=1
+            elif hi-lo!=1 or bisect_right(ts,fs[lo]+window)-bisect_left(ts,fs[lo]-window)!=1:
+                ambiguous_trading+=1
+    return {"unique_candidate_pairs":unique,"ambiguous_funding_legs":ambiguous_funding,
+            "ambiguous_trading_legs":ambiguous_trading,"unmatched_legs":unmatched}
 
 
 def calibration_report(store, *, allow_local_archive=False, limit=24):
@@ -52,7 +59,7 @@ def calibration_report(store, *, allow_local_archive=False, limit=24):
     if type(limit) is not int or not 1<=limit<=24:
         _reject()
     timestamp_bins=Counter(); absolute_bins=Counter(); relative_bins=Counter()
-    matching={str(w):Counter() for w in WINDOWS}
+    matching={str(w):Counter(dict.fromkeys(_TRANSFER_FIELDS,0)) for w in WINDOWS}
     eligible=complete=excluded_transfers=0
     with _archive(store,allow_local_archive) as (_,(_,_,rows,_,_)):
         recent=rows[-limit:]

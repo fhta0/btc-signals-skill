@@ -188,7 +188,7 @@ def test_ambiguous_transfer_candidate_is_never_unique():
           {"source":"funding","type":"131","ccy":"USD","delta":"-10","ts":t+3},
           {"source":"trading","type":"1","ccy":"USD","delta":"10","ts":t+2,
            "from_":"6","to":"18","subtype":"11"}]
-    assert c._transfer_counts(rows,10)=={"unique_candidate_pairs":0,"ambiguous_funding_legs":2,"unmatched_legs":0}
+    assert c._transfer_counts(rows,10)=={"unique_candidate_pairs":0,"ambiguous_funding_legs":2,"ambiguous_trading_legs":1,"unmatched_legs":0}
 
 
 def _unattested_archive(f,store):
@@ -243,7 +243,8 @@ def test_mock_public_budget_limit(archive,tmp_path,monkeypatch):
     result=p.research_archive(store,ledger_for(f,origin=Origin.PUBLIC),allow_local_archive=True,
                            allow_paid_public_model=True,adapter=adapter,policy=pol,budget=b)
     assert not endpoint.calls and b.used==0 and result["model"]["external_model_calls"]==0
-    assert not result["risk_increase_authorized"]
+    assert result["model"]["status"]=="wait_for_data" and "model_execution_incomplete" in result["risk"]["concerns"]
+    assert not result["model"]["unresolved"] and not result["risk_increase_authorized"]
 
 
 def test_historical_breach_survives_recovery(archive):
@@ -277,3 +278,163 @@ def test_calibration_nonzero_error_and_undefined_denominator(archive):
     assert result["absolute_error_cents_bins"]=={"10":2,"0":1}
     assert result["relative_error_bps_bins"]=={"undefined":3}
     assert not result["real_nav_authorized"]
+
+
+@pytest.mark.parametrize("mode",["single","team"])
+@pytest.mark.parametrize("fault,reason",[(TimeoutError,"timeout"),(ValueError,"invalid_stage")])
+def test_model_execution_failure_is_hard_gate(archive,monkeypatch,mode,fault,reason):
+    from crypto_advisor.agents import FixtureAdapter
+    f,store=archive; populate(f,store)
+    def fail(self,request):
+        raise fault("synthetic")
+    monkeypatch.setattr(FixtureAdapter,"invoke",fail)
+    result=p.research_archive(store,ledger_for(f),allow_local_archive=True,mode=mode)
+    assert result["account"]["drawdown"]=="below_warning" and result["account"]["market_coverage"]=="covered"
+    assert result["model"]["status"]=="wait_for_data" and result["model"]["reason"]==reason
+    assert not result["model"]["unresolved"]
+    assert result["decision_status"]=="wait_for_data" and result["strategy"]["status"]=="abstain"
+    assert "model_execution_incomplete" in result["risk"]["concerns"]
+    assert not result["risk_increase_authorized"]
+
+
+@pytest.mark.parametrize("mode",["single","team"])
+def test_valid_semantic_disagreement_is_not_execution_failure(archive,mode):
+    f,store=archive; populate(f,store)
+    result=p.research_archive(store,ledger_for(f),allow_local_archive=True,mode=mode)
+    assert result["model"]["status"]=="research_only" and result["model"]["unresolved"]
+    assert "model_execution_incomplete" not in result["risk"]["concerns"]
+    assert ("model_disagreement" in result["challenger"]["concerns"])==(mode=="team")
+    assert result["decision_status"]==("risk_review" if mode=="team" else "research_only")
+
+
+def _resolved_fixture(monkeypatch):
+    from dataclasses import replace
+    from crypto_advisor.agents import FixtureAdapter
+    original=FixtureAdapter.invoke
+    def resolved(self,request):
+        reply=original(self,request)
+        obj=json.loads(reply.content)
+        obj.update(thesis="range_bound",challenge="none_identified")
+        if "unresolved" in obj: obj["unresolved"]=False
+        return replace(reply,content=canonical(obj))
+    monkeypatch.setattr(FixtureAdapter,"invoke",resolved)
+
+
+def _set_balances(f,funding,assets):
+    import httpx
+    f.funding=funding
+    f.trading=sum(amount for _,amount in assets)
+    f.positions=[]
+    def balance(_request):
+        return httpx.Response(200,json={"code":"0","data":[{"uTime":str(f.now),"totalEq":str(f.trading),
+            "details":[{"ccy":ccy,"eqUsd":str(amount),"eq":str(amount),"cashBal":str(amount),
+                        "spotBal":str(amount) if ccy!="USD" else ""} for ccy,amount in assets]}]})
+    f.overrides[a.BALANCE]=balance
+
+
+def _both_spot_scopes(f):
+    from dataclasses import replace
+    ledger=ledger_for(f,spot=True)
+    btc=[e.envelope for e in ledger.entries]
+    return EvidenceLedger.seal("test-spot",ledger.cutoff_utc,ledger.origin,
+                                btc+[replace(x,instrument="ETH-USDT") for x in btc])
+
+
+@pytest.mark.parametrize("funding,assets,band",[
+    (0,[("USD",1000)],"at_most_half"),
+    (1000,[],"at_most_half"),
+    (990,[("BTC",10)],"at_most_half"),
+    (0,[("BTC",400),("USD",600)],"at_most_half"),
+    (0,[("BTC",500),("ETH",500)],"at_most_half"),
+    (0,[("BTC",501),("ETH",499)],"above_half"),
+    (0,[("BTC",600),("ETH",400),("USD",-500)],"above_half"),
+    (0,[("BTC",400),("ETH",400),("USD",-500)],"at_most_half"),
+])
+def test_concentration_scope_and_resolved_team_path(archive,monkeypatch,funding,assets,band):
+    f,store=archive; _set_balances(f,funding,assets); populate(f,store)
+    _resolved_fixture(monkeypatch)
+    result=p.research_archive(store,_both_spot_scopes(f),allow_local_archive=True)
+    assert result["model"]["status"]=="research_only" and not result["model"]["unresolved"]
+    assert result["account"]["market_coverage"]=="covered" and result["account"]["drawdown"]=="below_warning"
+    assert result["account"]["positive_trading_equity_concentration"]==band
+    assert ("concentration_review" in result["risk"]["concerns"])==(band=="above_half")
+    assert result["decision_status"]==("risk_review" if band=="above_half" else "research_only")
+    assert result["strategy"]["status"]==("abstain" if band=="above_half" else "hypothesis_only")
+    assert not result["risk_increase_authorized"]
+
+
+@pytest.mark.parametrize("ccy",["USDT","USDC"])
+def test_stablecoin_not_usd_and_uncovered_pending_independent_evidence(archive,ccy):
+    f,store=archive; _set_balances(f,0,[(ccy,1000)]); populate(f,store)
+    result=p.research_archive(store,_both_spot_scopes(f),allow_local_archive=True)
+    assert result["account"]["market_coverage"]=="incomplete"
+    assert result["decision_status"]=="wait_for_data" and not result["risk_increase_authorized"]
+    assert ccy not in canonical(result["account"])
+
+
+@pytest.mark.parametrize("fund,trade,window,expected",[
+    ([0],[0,3],10,(0,1,2,0)),
+    ([0,8],[4,12],5,(0,2,2,0)),
+    ([0],[0,50],0,(1,0,0,1)),
+    ([0],[0,50],100,(0,1,2,0)),
+    ([0,0],[0,0],0,(0,2,2,0)),
+    ([],[5],10,(0,0,0,1)),
+    ([5],[],10,(0,0,0,1)),
+])
+def test_transfer_windows_bidirectional_partition(fund,trade,window,expected):
+    t=START*M
+    rows=[{"source":"funding","type":"131","ccy":"USD","delta":"-10","ts":t+x} for x in fund]
+    rows += [{"source":"trading","type":"1","ccy":"USD","delta":"10","ts":t+x,
+              "from_":"6","to":"18","subtype":"11"} for x in trade]
+    result=c._transfer_counts(rows,window)
+    assert result==dict(zip(c._TRANSFER_FIELDS,expected))
+    assert len(fund)+len(trade)==2*result["unique_candidate_pairs"]+result["ambiguous_funding_legs"]+result["ambiguous_trading_legs"]+result["unmatched_legs"]
+    assert c._transfer_counts(list(reversed(rows)),window)==result
+
+
+@pytest.mark.parametrize("anchor",[False,True])
+def test_calibration_windows_fixed_zero_when_no_complete_statement(archive,anchor):
+    f,store=archive
+    if anchor:
+        with f.adapter() as adapter: store.capture_hour(adapter)
+    result=c.calibration_report(store,allow_local_archive=True)
+    assert result["complete_candidate_statements"]==0
+    assert result["transfer_diagnostics_by_window_ms"]=={str(w):dict.fromkeys(c._TRANSFER_FIELDS,0) for w in c.WINDOWS}
+
+
+@pytest.mark.parametrize("bad",["truthy_local","truthy_paid","subclass"])
+def test_strict_authorization_before_archive_read(archive,monkeypatch,bad):
+    f,store=archive
+    def fail(*args,**kwargs): pytest.fail("archive read or model execution before rejection")
+    monkeypatch.setattr(store,"_read",fail)
+    monkeypatch.setattr(p,"run_agents",fail)
+    kwargs={"allow_local_archive":True}
+    if bad=="truthy_local": kwargs["allow_local_archive"]=1
+    elif bad=="truthy_paid": kwargs["allow_paid_public_model"]=1
+    else:
+        class Subclass(l.AccountLedger):
+            _read=fail
+        store=object.__new__(Subclass)  # no constructor/open, exact-type rejection
+    with pytest.raises(ValueError,match=p._ERROR):
+        p.research_archive(store,ledger_for(f),**kwargs)
+
+
+@pytest.mark.parametrize("mode,stages",[("single",1),("team",4)])
+def test_fixed_run_id_repeated_calls_reserve_and_settle_independently(archive,tmp_path,monkeypatch,mode,stages):
+    f,store=archive; _unattested_archive(f,store)
+    endpoint=FakeEndpoint(); b=book(tmp_path)
+    adapter,pol=provider(b,endpoint)
+    monkeypatch.setenv("OKX_ADVISOR_V25C2_PUBLIC_MODEL","1")
+    ledger=ledger_for(f,origin=Origin.PUBLIC)
+    kwargs=dict(allow_local_archive=True,allow_paid_public_model=True,mode=mode,adapter=adapter,policy=pol,budget=b)
+    first=p.research_archive(store,ledger,**kwargs)
+    first_cost=pol.cost(8,4)*stages
+    assert b.used==first_cost and first["model"]["external_model_calls"]==stages
+    second=p.research_archive(store,ledger,**kwargs)
+    assert b.used==2*first_cost and second["model"]["external_model_calls"]==stages
+    with closing(sqlite3.connect(b._path)) as db:
+        rows=db.execute("SELECT id,binding,state FROM reservations").fetchall()
+    assert len(rows)==2*stages and len({r[0] for r in rows})==2*stages
+    assert len({r[1] for r in rows})==stages and all(r[2]=="settled" for r in rows)
+    assert len(endpoint.calls)==4*stages
+    assert not first["risk_increase_authorized"] and not second["risk_increase_authorized"]
