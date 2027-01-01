@@ -140,6 +140,7 @@ crypto-investment-advisor/
 - matplotlib>=3.7.0
 - httpx>=0.28,<1（独立只读 Advisor）
 - tzdata>=2024.1（跨平台时区支持）
+- cryptography>=44,<51（离线角色分离 Ed25519 签名校验）
 
 ## 行情脚本
 

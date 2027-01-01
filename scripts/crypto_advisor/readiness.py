@@ -12,7 +12,7 @@ from .account_ledger import _digest
 from .contracts import canonical
 from .public_quotes import quote_report
 
-VERSION = "2.5d1.0"
+VERSION = "2.5d1.1"
 GATE = "OKX_ADVISOR_V25D1_READINESS"
 DIMENSIONS = ("funding", "trading", "positions", "collateral", "liabilities",
               "earn", "classic", "subaccounts", "cash_flows", "settlement", "stablecoin_quotes")
@@ -39,7 +39,8 @@ def inspect_mode(*, key, allow_private=False, transport=None, config=None, clock
         end = a.ms(adapter._clock())
         if (raw.get("perm")!="read_only" or type(raw.get("acctLv")) is not str
                 or raw["acctLv"] not in ("1","2","3","4") or type(raw.get("posMode")) is not str
-                or raw["posMode"] not in ("net_mode","long_short_mode")
+                or not _position_mode(raw["acctLv"],raw["posMode"])
+                or ("enableSpotBorrow" in raw and type(raw["enableSpotBorrow"]) is not bool)
                 or type(raw.get("autoLoan")) is not bool or not start<=end<=start+MAX_CONFIG_AGE):
             a.reject()
         uid = a.digits(raw.get("uid"))
@@ -47,15 +48,21 @@ def inspect_mode(*, key, allow_private=False, transport=None, config=None, clock
         return {"version":VERSION,"origin":adapter.origin,
                 "scope_tag":a.tag(key,adapter._config.host+":"+uid+":"+adapter.origin),
                 "account_mode":raw["acctLv"],"position_mode":raw["posMode"],
-                "auto_borrow":raw["autoLoan"],"account_role":"master" if main==uid else "subaccount",
+                "auto_borrow":raw["autoLoan"],"spot_borrow":raw.get("enableSpotBorrow"),"account_role":"master" if main==uid else "subaccount",
                 "read_only":True,"received_ms":end}
 
 
+def _position_mode(level, position):
+    return type(position) is str and (position in ("net_mode","long_short_mode") or
+                                      (level=="1" and position==""))
+
+
 def _mode(mode, cutoff):
-    _shape(mode,"version origin scope_tag account_mode position_mode auto_borrow account_role read_only received_ms")
+    _shape(mode,"version origin scope_tag account_mode position_mode auto_borrow spot_borrow account_role read_only received_ms")
     if (mode["version"]!=VERSION or mode["origin"] not in ("okx","fixture")
             or mode["account_mode"] not in ("1","2","3","4")
-            or mode["position_mode"] not in ("net_mode","long_short_mode")
+            or not _position_mode(mode["account_mode"],mode["position_mode"])
+            or (mode["spot_borrow"] is not None and type(mode["spot_borrow"]) is not bool)
             or mode["account_role"] not in ("master","subaccount")
             or type(mode["auto_borrow"]) is not bool or mode["read_only"] is not True):
         a.reject()
@@ -83,9 +90,11 @@ def _signed(envelope, role, trust):
 
 
 def _bound(body, role, mode, cutoff, extra):
-    _shape(body,"version role origin scope_tag available_ms "+extra)
+    mode_bound = role in ("inventory","reconciliation","ground_truth")
+    _shape(body,"version role origin scope_tag available_ms "+("mode_hash " if mode_bound else "")+extra)
     if (body["version"]!=VERSION or body["role"]!=role or body["scope_tag"]!=mode["scope_tag"]
-            or body["origin"]!=mode["origin"] or a.ms(body["available_ms"])>cutoff):
+            or body["origin"]!=mode["origin"] or a.ms(body["available_ms"])>cutoff
+            or (mode_bound and body["mode_hash"]!=_digest(mode))):
         a.reject()
 
 
@@ -144,16 +153,18 @@ def evaluate_readiness(*, mode, inventory, reconciliation, truth, certificate, r
         if t["snapshot_hash"]!=snapshot or t["available_ms"]<valuation or t["label"]!="verified" or len({*hashes,independent,_hash(t["evidence_hash"]),_hash(t["split_hash"]),snapshot})!=len(hashes)+4:
             a.reject()
         c=_signed(certificate,"certificate",trust)
-        _bound(c,"certificate",mode,now,"serial evidence_hash issued_ms expires_ms")
+        _bound(c,"certificate",mode,now,"serial evidence_hash cutoff_ms issued_ms expires_ms")
         bundle=_digest({"mode":mode,"inventory":inventory,"reconciliation":reconciliation,"truth":truth,"quote_batch":quote_batch})
         issued,expires=a.ms(c["issued_ms"]),a.ms(c["expires_ms"])
         serial=_hash(c["serial"])
-        if (c["evidence_hash"]!=bundle or not cutoff<=issued<=a.ms(c["available_ms"])<=now<expires
+        if (c["evidence_hash"]!=bundle or a.ms(c["cutoff_ms"])!=cutoff or not cutoff<=issued<=a.ms(c["available_ms"])<=now<expires
                 or expires-issued>MAX_CERT_AGE or expires-cutoff>MAX_CERT_AGE):
             a.reject()
         v=_signed(revocations,"revocations",trust)
-        _bound(v,"revocations",mode,now,"expires_ms revoked_serials")
-        if not issued<=a.ms(v["available_ms"])<=now<a.ms(v["expires_ms"])<=v["available_ms"]+MAX_REVOCATION_AGE:
+        _bound(v,"revocations",mode,now,"certificate_key sequence expires_ms revoked_serials")
+        if (v["certificate_key"]!=trust["certificate"] or type(v["sequence"]) is not int
+                or not 0<=v["sequence"]<=2**63-1
+                or not issued<=a.ms(v["available_ms"])<=now<a.ms(v["expires_ms"])<=v["available_ms"]+MAX_REVOCATION_AGE):
             a.reject()
         revoked=v["revoked_serials"]
         if type(revoked) is not list or len(revoked)>4096:
@@ -161,6 +172,6 @@ def evaluate_readiness(*, mode, inventory, reconciliation, truth, certificate, r
         if len({_hash(x) for x in revoked})!=len(revoked) or serial in revoked:
             a.reject()
         out["status"]="fixture_candidate" if mode["origin"]=="fixture" else "signed_candidate_only"
-    except (ValueError,TypeError,KeyError,ArithmeticError,AttributeError):
+    except (ValueError,TypeError,KeyError,ArithmeticError,AttributeError,RecursionError):
         pass
     return out

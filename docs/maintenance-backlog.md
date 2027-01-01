@@ -299,3 +299,22 @@ Accepted three non-blocking test enhancements, unchanged in the reviewed merge:
   trading availability by region, full account inventory/export coverage,
   independent label custody, revocation freshness/rollback controls,
   and independently review real certificate issuance. No production NAV change.
+
+## PR #13 first review (reviewed 0088b158)
+
+- [x] M-1: explicit Kraken canonical/alias key allowlists, strict coin isolation.
+- [x] M-2: four bounded 50-trade windows, exact causal as-of selection per
+  source, no pre-valuation trade means unknown; strict validation of all rows.
+- [x] L-1: signed mode hashes for the three evidence roles, signed cutoff,
+  revocation issuer key and bounded integer sequence; protocol 2.5d1.1.
+- [x] L-2: spot-only empty position mode and independent spot borrowing setting.
+- [x] N-1/2/3: positive volume and IDs, broken trade rejection, fixed User-Agent,
+  recursive-input fail-closed boundary and README dependency consistency.
+- [x] Five critical test groups: independent signed binding mutation cases,
+  live-shaped candidate/never NAV, exact certificate and revocation boundaries,
+  independent explicit network gates, subaccount/cardinality/submillisecond
+  and real-format time-window regressions.
+- [ ] Authorized live API shape, source availability, completeness and custody
+  verification; persistent monotonic issuer revocation watermarks and latest
+  trustworthy revocation distribution. Signed sequence alone cannot prevent
+  rollback across calls. No certified production NAV or policy relaxation.
