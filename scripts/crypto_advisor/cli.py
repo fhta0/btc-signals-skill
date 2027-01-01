@@ -12,7 +12,15 @@ def main(argv=None):
     mode.add_argument("--agent-demo", choices=("single", "team"), help="Offline V2.2b synthetic agent runner")
     mode.add_argument("--evaluation-demo", action="store_true", help="Offline paired synthetic agent evaluation")
     mode.add_argument("--shadow-demo", action="store_true", help="Offline synthetic V2.3 historical simulation")
+    mode.add_argument("--forward-demo", action="store_true", help="Offline synthetic V2.4 forward capture protocol")
     args = parser.parse_args(argv)
+    if args.forward_demo:
+        from .forward_demo import forward_demo
+        try:
+            write_json(forward_demo())
+            return 0
+        except (ValueError, OSError):
+            return report_error()
     if args.shadow_demo:
         from .shadow_demo import shadow_demo
         try:
