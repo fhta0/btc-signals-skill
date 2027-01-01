@@ -30,6 +30,7 @@ MODULES = {
     "crypto_advisor/scheduler.py", "crypto_advisor/scheduler_demo.py",
     "crypto_advisor/portfolio_fixture.py", "crypto_advisor/persistent_research.py", "crypto_advisor/persistent_demo.py",
     "crypto_advisor/account_readonly.py", "crypto_advisor/account_ledger.py",
+    "crypto_advisor/personal_research.py", "crypto_advisor/account_calibration.py",
     "advisor/__init__.py", "advisor/account.py", "advisor/client.py", "advisor/config.py",
     "advisor/demo.py", "advisor/errors.py", "advisor/history.py", "advisor/market.py",
     "advisor/notifications.py", "advisor/public_cli.py", "advisor/risk.py", "advisor/snapshot.py",
@@ -123,6 +124,7 @@ with redirect_stdout(io.StringIO()):
 assert "advisor.client" not in sys.modules and "advisor.market" not in sys.modules
 assert "crypto_advisor.forward_account" not in sys.modules
 assert "crypto_advisor.account_readonly" not in sys.modules and "crypto_advisor.account_ledger" not in sys.modules
+assert "crypto_advisor.personal_research" not in sys.modules and "crypto_advisor.account_calibration" not in sys.modules
 import crypto_advisor, advisor, datasource
 for package in (crypto_advisor, advisor, datasource):
     assert Path(package.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
@@ -183,6 +185,16 @@ else:
 assert not (inside / ACCOUNT_DB).exists()
 store = AccountLedger(outside, create=True)
 assert store.history()["total_records"] == 0
+from crypto_advisor.personal_research import research_archive
+from crypto_advisor.account_calibration import calibration_report
+from crypto_advisor.research_demo import demo_ledger
+for operation in (lambda: research_archive(store, demo_ledger()), lambda: calibration_report(store)):
+    try:
+        operation()
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Default local archive consent bypass")
 try:
     OKXReadOnly()
 except ValueError:

@@ -194,12 +194,11 @@ class AccountLedger(q.Scheduler):
             a.reject()
         # No network under SQLite write lock. Save only if tail and current hour
         # remain unchanged. A failed capture never creates a synthetic snapshot.
-        now=self._now()
-        slot=now//q.HOUR*q.HOUR
-        if now>=slot+q.WINDOW:
-            a.reject()
         with self._read() as (watermark,(salt,tail,rows,_,size)):
-            if now<watermark:
+            # Sample only once the committed read snapshot has been acquired.
+            now=self._now()
+            slot=now//q.HOUR*q.HOUR
+            if now>=slot+q.WINDOW or now<watermark:
                 a.reject()
             if rows and (rows[-1]["capture"]["origin"]!=adapter.origin or now<rows[-1]["capture"]["received_ms"]//1000):
                 a.reject()

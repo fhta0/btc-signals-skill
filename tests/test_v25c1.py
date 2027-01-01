@@ -676,3 +676,64 @@ def test_missing_database_readonly_no_creation(tmp_path):
     with pytest.raises(ValueError):
         l.AccountLedger(private)
     assert sorted(p.name for p in private.iterdir())==[q.CONFIG_NAME]
+
+
+def test_previous_draft_ledger_version_not_opened_or_overwritten(state):
+    f,store=state
+    with closing(sqlite3.connect(store.path)) as db:
+        db.execute("UPDATE meta SET version='2.5c1.0' WHERE id=1")
+        db.commit()
+    before=store.path.read_bytes()
+    with pytest.raises(ValueError):
+        l.AccountLedger(store.directory,clock=lambda:f.now//M)
+    with pytest.raises(FileExistsError):
+        l.AccountLedger(store.directory,create=True,clock=lambda:f.now//M)
+    assert store.path.read_bytes()==before
+
+
+@pytest.mark.parametrize("inversion",[False,True])
+def test_trading_multiple_rows_per_page_full_reverse(state,monkeypatch,inversion):
+    monkeypatch.setattr(a,"LIMIT",2)
+    f,store=state
+    with f.adapter() as adapter:
+        store.capture_hour(adapter)
+        f.now+=H*M
+        f.trading=910
+        f.trading_bills=[bill("trading",102,f.now,"2",4,910),
+                         bill("trading",101,f.now-1000 if inversion else f.now,"2",3,906),
+                         bill("trading",100,f.now,"2",2,903),bill("trading",99,f.now,"2",1,901)]
+        report=store.capture_hour(adapter)
+    assert report["pagination_complete"] is not inversion
+    assert report["nav"]==(None if inversion else "1.01")
+    if not inversion:
+        with store._read() as (_,(salt,_,rows,_,_)):
+            assert [(r["seq"],r["id"]) for r in rows[-1]["capture"]["bills"]]==[
+                (i,a.tag(salt,"trading:"+str(98+i))) for i in range(1,5)]
+
+
+@pytest.mark.parametrize("outside",[False,True])
+def test_capture_clock_sample_after_read_snapshot(state,monkeypatch,outside):
+    from contextlib import contextmanager
+    f,store=state
+    other=l.AccountLedger(store.directory,clock=lambda:f.now//M)
+    original=store._read
+    # Deterministically advance another instance before the reader acquires
+    # its committed SQLite snapshot, rather than relying on a sleep/race.
+    @contextmanager
+    def read():
+        f.now+=M
+        with f.adapter() as adapter:
+            committed=other.capture_hour(adapter)
+        assert committed["nav"] is None  # not an exact valuation boundary
+        if outside:
+            f.now=(START+q.WINDOW)*M
+        with original() as result:
+            yield result
+    monkeypatch.setattr(store,"_read",read)
+    with f.adapter() as adapter:
+        if outside:
+            with pytest.raises(ValueError):
+                store.capture_hour(adapter)
+        else:
+            assert store.capture_hour(adapter)["nav_reason"]=="valuation_boundary_unverified"
+    assert len(f.requests)==5  # other instance only

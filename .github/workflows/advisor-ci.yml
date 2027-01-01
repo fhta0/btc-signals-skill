@@ -16,6 +16,9 @@ jobs:
     timeout-minutes: 15
     env:
       PYTHONUTF8: '1'
+      OKX_ADVISOR_V25C_READONLY: '0'
+      OKX_ADVISOR_V25C2_LOCAL_RESEARCH: '0'
+      OKX_ADVISOR_V25C2_PUBLIC_MODEL: '0'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,7 +30,7 @@ jobs:
       - name: Clean sdist and wheel allowlists and isolated wheel runtime
         run: python tests/check_distribution.py
       - name: Standalone scheduler regressions before editable install
-        run: python -m pytest tests/test_v25a.py tests/test_v25b.py tests/test_v25c1.py -q
+        run: python -m pytest tests/test_v25a.py tests/test_v25b.py tests/test_v25c1.py tests/test_v25c2.py -q
       - run: python -m pip install -e .
       - run: python -m crypto_advisor --demo
       - run: crypto-advisor --demo
@@ -50,4 +53,4 @@ jobs:
         if: runner.os == 'Windows'
         env:
           PYTHONUTF8: '0'
-        run: python -m pytest tests/test_package_compat.py tests/test_v22a.py tests/test_v22b.py tests/test_v22c.py tests/test_v23.py tests/test_v24.py tests/test_v25a.py tests/test_v25b.py tests/test_v25c1.py -q
+        run: python -m pytest tests/test_package_compat.py tests/test_v22a.py tests/test_v22b.py tests/test_v22c.py tests/test_v23.py tests/test_v24.py tests/test_v25a.py tests/test_v25b.py tests/test_v25c1.py tests/test_v25c2.py -q
