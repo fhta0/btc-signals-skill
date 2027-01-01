@@ -106,3 +106,13 @@ Accepted non-blocking observations for later maintenance:
   valid, prerelease journal version isolated. Document rolling outcome window.
 - [x] Add private projection, CLI/encoding/isolation, interrupted creation,
   streamed bounds/deadline, rehashed type/chronology regressions.
+
+## PR #7 second review (merged at f7ef96a, reviewed ca71f7a)
+
+Accepted three non-blocking test enhancements, unchanged in the reviewed merge:
+
+- [ ] Stream EOF after a complete valid JSON body crosses the monotonic deadline:
+  explicitly exercise the post-loop deadline guard in forward_market.
+- [ ] Assert _project(None, ...) rejects non-dict input; separately exercise valid
+  account sections with top-level complete != True yielding snapshot_incomplete.
+- [ ] Assert a negative subquantum MACD residue normalizes to canonical zero.

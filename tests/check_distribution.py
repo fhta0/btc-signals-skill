@@ -27,6 +27,7 @@ MODULES = {
     "crypto_advisor/shadow.py", "crypto_advisor/shadow_history.py", "crypto_advisor/shadow_demo.py",
     "crypto_advisor/forward.py", "crypto_advisor/forward_market.py", "crypto_advisor/forward_account.py",
     "crypto_advisor/forward_demo.py",
+    "crypto_advisor/scheduler.py", "crypto_advisor/scheduler_demo.py",
     "advisor/__init__.py", "advisor/account.py", "advisor/client.py", "advisor/config.py",
     "advisor/demo.py", "advisor/errors.py", "advisor/history.py", "advisor/market.py",
     "advisor/notifications.py", "advisor/public_cli.py", "advisor/risk.py", "advisor/snapshot.py",
@@ -112,6 +113,7 @@ with redirect_stdout(io.StringIO()):
     assert main(["--agent-demo", "team"]) == 0
     assert main(["--evaluation-demo"]) == 0
     assert main(["--shadow-demo"]) == 0
+    assert main(["--scheduler-demo"]) == 0
 assert "advisor.client" not in sys.modules and "httpx" not in sys.modules and "advisor.market" not in sys.modules
 with redirect_stdout(io.StringIO()):
     assert main(["--forward-demo"]) == 0

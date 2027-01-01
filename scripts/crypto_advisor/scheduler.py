@@ -1,0 +1,347 @@
+"""V2.5a: private, durable, offline-only hourly task execution.
+
+A single-host SQLite queue, not a live research or external delivery service.
+"""
+from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass, field
+import json
+import os
+from pathlib import Path
+import secrets
+import sqlite3
+import stat
+import time
+
+VERSION = "2.5a.0"
+HOUR = 3600
+WINDOW = 300
+MAX_TIME = 253402300799  # last representable UTC second (year 9999)
+CONFIG_NAME = "scheduler.private.json"
+DB_NAME = "scheduler.sqlite3"
+_TASK = "offline_fixture"
+_MAX_ROWS = 24 * 31 + 2
+_MAX_BYTES = 16 * 1024 * 1024
+_ERROR = "Private scheduler rejected operation"
+
+
+@dataclass(frozen=True, slots=True)
+class Config:
+    max_attempts: int = 3
+    lease_seconds: int = 30
+    retry_seconds: int = 10
+    retention_days: int = 7
+    allow_paid_model: bool = False
+    allow_account: bool = False
+    allow_email: bool = False
+    allow_trading: bool = False
+
+    def __post_init__(self):
+        for name, low, high in (
+            ("max_attempts", 1, 5), ("lease_seconds", 1, 120),
+            ("retry_seconds", 1, 60), ("retention_days", 1, 31),
+        ):
+            value = getattr(self, name)
+            if type(value) is not int or not low <= value <= high:
+                raise ValueError("Invalid scheduler configuration")
+        if any(getattr(self, name) is not False for name in (
+                "allow_paid_model", "allow_account", "allow_email", "allow_trading")):
+            raise ValueError("External operations prohibited")
+
+
+def _plain(path, directory=False):
+    info = path.lstat()
+    if (not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode))
+            or getattr(info, "st_file_attributes", 0) & 0x400):
+        raise ValueError("Private path must not be a link or special file")
+    return info
+
+
+def _private(path, directory=False):
+    info = _plain(path, directory)
+    if os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+        raise ValueError("Owner-only private directory and files required")
+    if not directory and info.st_nlink != 1:
+        raise ValueError("Private hard links prohibited")
+    return info
+
+
+def _directory(value):
+    path = Path(value)
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError("Explicit absolute private directory required")
+    for parent in (path, *path.parents):
+        _plain(parent, True)
+        if (parent / ".git").exists() or (parent / ".git").is_symlink():
+            raise ValueError("Private directory must be outside Git checkout")
+    root = Path(__file__).resolve().parents[2]
+    if path.resolve().is_relative_to(root):
+        raise ValueError("Private directory must be outside source tree")
+    _private(path, True)
+    return path
+
+
+def _unique_pairs(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("Duplicate configuration field")
+        out[key] = value
+    return out
+
+
+def load_config(directory):
+    """Read only the fixed local config file; never consult environment secrets."""
+    path = _directory(directory) / CONFIG_NAME
+    expected = _private(path)
+    try:
+        with path.open("rb") as stream:
+            if not os.path.samestat(expected, os.fstat(stream.fileno())):
+                raise ValueError(_ERROR)
+            raw = stream.read(8193)
+        if len(raw) > 8192:
+            raise ValueError(_ERROR)
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_pairs)
+        if type(data) is not dict or set(data) - set(asdict(Config())):
+            raise ValueError(_ERROR)
+        return Config(**data)
+    except (ValueError, TypeError, RecursionError, OSError):
+        raise ValueError("Invalid private scheduler configuration") from None
+
+
+_SCHEMA = (
+    """CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK(id=1), version TEXT NOT NULL,
+        config TEXT NOT NULL, last_clock INTEGER NOT NULL CHECK(last_clock>=0)) STRICT""",
+    """CREATE TABLE jobs (slot INTEGER PRIMARY KEY CHECK(slot>=0 AND slot%3600=0),
+        status TEXT NOT NULL CHECK(status IN ('queued','running','succeeded','failed','expired')),
+        attempts INTEGER NOT NULL CHECK(attempts BETWEEN 0 AND 5),
+        ready INTEGER NOT NULL CHECK(ready>=slot AND ready<slot+300),
+        lease INTEGER, token TEXT, ended INTEGER, result INTEGER,
+        CHECK((status='running' AND lease IS NOT NULL AND lease>ready AND lease<=slot+300
+               AND token IS NOT NULL AND length(token)=32 AND ended IS NULL AND result IS NULL)
+          OR (status='queued' AND lease IS NULL AND token IS NULL AND ended IS NULL AND result IS NULL)
+          OR (status IN ('succeeded','failed','expired') AND lease IS NULL AND token IS NULL
+              AND ended IS NOT NULL AND ended>=slot AND
+              ((status='succeeded' AND ended<slot+300 AND result=1 AND result IS NOT NULL)
+              OR (status!='succeeded' AND result IS NULL))))) STRICT""",
+    """CREATE TABLE events (id INTEGER PRIMARY KEY, slot INTEGER NOT NULL REFERENCES jobs(slot) ON DELETE CASCADE,
+        at INTEGER NOT NULL CHECK(at>=slot), attempt INTEGER NOT NULL CHECK(attempt BETWEEN 0 AND 5),
+        event TEXT NOT NULL CHECK(event IN ('scheduled','claimed','retry','lease_lost','succeeded','failed','expired'))) STRICT""",
+)
+_EXPECTED = {name: sql for name, sql in zip(("meta", "jobs", "events"), _SCHEMA)}
+
+
+@dataclass(frozen=True, slots=True)
+class Claim:
+    slot: int
+    attempt: int
+    token: str = field(repr=False)
+
+
+class Scheduler:
+    """Fixed task queue. Default clock is host UTC; injected clocks are fixture-only."""
+    def __init__(self, directory, *, create=False, clock=None):
+        if type(create) is not bool or (clock is not None and not callable(clock)):
+            raise ValueError(_ERROR)
+        self.directory = _directory(directory)
+        self._dir_identity = _private(self.directory, True)
+        self.config = load_config(self.directory)
+        self._config_json = json.dumps(asdict(self.config), sort_keys=True, separators=(",", ":"))
+        self._clock = clock if clock is not None else lambda: int(time.time())
+        self.path = self.directory / DB_NAME
+        if create:
+            for suffix in ("-journal", "-wal", "-shm"):
+                sidecar = Path(str(self.path) + suffix)
+                if sidecar.exists() or sidecar.is_symlink():
+                    raise ValueError(_ERROR)
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                self._identity = os.fstat(fd)
+            finally:
+                os.close(fd)
+            try:
+                with self._tx(initialize=True) as (db, now):
+                    for sql in _SCHEMA:
+                        db.execute(sql)
+                    db.execute("INSERT INTO meta VALUES (1,?,?,?)", (VERSION, self._config_json, now))
+            except BaseException:
+                try:
+                    if os.path.samestat(self._identity, _private(self.path)):
+                        self.path.unlink()
+                except (ValueError, OSError):
+                    pass
+                raise
+        else:
+            self._identity = _private(self.path)
+            with self._tx():
+                pass
+
+    def _paths(self):
+        if not os.path.samestat(self._dir_identity, _private(_directory(self.directory), True)):
+            raise ValueError(_ERROR)
+        info = _private(self.path)
+        if info.st_size > _MAX_BYTES or not os.path.samestat(self._identity, info):
+            raise ValueError(_ERROR)
+        for suffix in ("-journal", "-wal", "-shm"):
+            sidecar = Path(str(self.path) + suffix)
+            if sidecar.exists() or sidecar.is_symlink():
+                if suffix != "-journal":
+                    raise ValueError(_ERROR)
+                try:
+                    info = _private(sidecar)
+                except FileNotFoundError:
+                    # Another committed writer may remove the rollback journal.
+                    continue
+                if info.st_size > _MAX_BYTES:
+                    raise ValueError(_ERROR)
+
+    def _now(self):
+        now = self._clock()
+        if type(now) is not int or not 0 <= now <= MAX_TIME - HOUR:
+            raise ValueError("Invalid scheduler clock")
+        return now
+
+    @contextmanager
+    def _tx(self, initialize=False):
+        self._paths()
+        try:
+            with closing(sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=10)) as db:
+                db.execute("PRAGMA trusted_schema=OFF")
+                db.execute("PRAGMA foreign_keys=ON")
+                db.execute("PRAGMA synchronous=FULL")
+                db.execute("PRAGMA secure_delete=ON")
+                if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+                    raise ValueError(_ERROR)
+                page_size, = db.execute("PRAGMA page_size").fetchone()
+                db.execute(f"PRAGMA max_page_count={_MAX_BYTES // page_size}")
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    self._paths()
+                    now = self._now()  # capture after obtaining write lock
+                    if not initialize:
+                        self._validate(db, now)
+                        db.execute("UPDATE meta SET last_clock=? WHERE id=1", (now,))
+                    yield db, now
+                    self._paths()
+                    db.commit()
+                except BaseException:
+                    db.rollback()
+                    raise
+        except sqlite3.Error:
+            raise ValueError(_ERROR) from None
+
+    def _validate(self, db, now):
+        schema = db.execute("SELECT name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' LIMIT 4").fetchall()
+        if len(schema) != 3 or dict(schema) != _EXPECTED:
+            raise ValueError(_ERROR)
+        meta = db.execute("SELECT id,version,config,last_clock FROM meta LIMIT 2").fetchall()
+        if len(meta) != 1 or meta[0][:3] != (1, VERSION, self._config_json) or not 0 <= meta[0][3] <= now:
+            raise ValueError("Scheduler scope, configuration or clock mismatch")
+        if (db.execute("SELECT count(*) FROM jobs").fetchone()[0] > _MAX_ROWS or
+                db.execute("SELECT count(*) FROM events").fetchone()[0] > _MAX_ROWS * 16 or
+                db.execute("PRAGMA foreign_key_check").fetchone() is not None or
+                db.execute("SELECT 1 FROM jobs WHERE slot>? OR attempts>? OR ended>? "
+                           "OR (status='running' AND (attempts=0 OR lease>?)) "
+                           "OR (status='succeeded' AND attempts=0) LIMIT 1",
+                           (now, self.config.max_attempts, now, now + self.config.lease_seconds)).fetchone()
+                or db.execute("SELECT 1 FROM events WHERE at>? OR attempt>? LIMIT 1",
+                              (now, self.config.max_attempts)).fetchone()):
+            raise ValueError(_ERROR)
+
+    @staticmethod
+    def _event(db, slot, now, attempt, event):
+        db.execute("INSERT INTO events(slot,at,attempt,event) VALUES (?,?,?,?)", (slot, now, attempt, event))
+
+    def _finish(self, db, slot, now, attempt, status):
+        db.execute("UPDATE jobs SET status=?,lease=NULL,token=NULL,ended=?,result=? WHERE slot=?",
+                   (status, now, 1 if status == "succeeded" else None, slot))
+        self._event(db, slot, now, attempt, status)
+
+    def _retry(self, db, slot, now, attempt):
+        ready = now + self.config.retry_seconds * 2 ** (attempt - 1)
+        if attempt >= self.config.max_attempts or ready >= slot + WINDOW:
+            self._finish(db, slot, now, attempt, "failed")
+        else:
+            db.execute("UPDATE jobs SET status='queued',ready=?,lease=NULL,token=NULL WHERE slot=?", (ready, slot))
+            self._event(db, slot, now, attempt, "retry")
+
+    def _maintain(self, db, now):
+        for slot, attempt in db.execute("SELECT slot,attempts FROM jobs WHERE status IN ('queued','running') AND slot+300<=?", (now,)).fetchall():
+            self._finish(db, slot, now, attempt, "expired")
+        for slot, attempt in db.execute("SELECT slot,attempts FROM jobs WHERE status='running' AND lease<=?", (now,)).fetchall():
+            self._event(db, slot, now, attempt, "lease_lost")
+            self._retry(db, slot, now, attempt)
+        db.execute("DELETE FROM jobs WHERE ended IS NOT NULL AND ended<=?", (now - self.config.retention_days * 86400,))
+
+    def tick(self):
+        """Schedule only current UTC hour in first five minutes; never backfill."""
+        with self._tx() as (db, now):
+            self._maintain(db, now)
+            slot = now // HOUR * HOUR
+            if now >= slot + WINDOW:
+                return False
+            cursor = db.execute("INSERT INTO jobs VALUES (?,'queued',0,?,NULL,NULL,NULL,NULL) ON CONFLICT(slot) DO NOTHING", (slot, now))
+            if cursor.rowcount:
+                self._event(db, slot, now, 0, "scheduled")
+            return bool(cursor.rowcount)
+
+    def claim(self):
+        with self._tx() as (db, now):
+            self._maintain(db, now)
+            row = db.execute("SELECT slot,attempts FROM jobs WHERE status='queued' AND ready<=? ORDER BY slot LIMIT 1", (now,)).fetchone()
+            if row is None:
+                return None
+            slot, previous = row
+            attempt = previous + 1
+            token = secrets.token_hex(16)
+            db.execute("UPDATE jobs SET status='running',attempts=?,lease=?,token=? WHERE slot=?",
+                       (attempt, min(now + self.config.lease_seconds, slot + WINDOW), token, slot))
+            self._event(db, slot, now, attempt, "claimed")
+            return Claim(slot, attempt, token)
+
+    def complete(self, claim, *, succeeded):
+        """Fence stale workers; a success means only the fixed local fixture passed."""
+        if type(claim) is not Claim or type(succeeded) is not bool:
+            raise ValueError(_ERROR)
+        with self._tx() as (db, now):
+            self._maintain(db, now)
+            row = db.execute("SELECT attempts,token FROM jobs WHERE slot=? AND status='running'", (claim.slot,)).fetchone()
+            if row != (claim.attempt, claim.token):
+                return False
+            if succeeded:
+                self._finish(db, claim.slot, now, claim.attempt, "succeeded")
+            else:
+                self._retry(db, claim.slot, now, claim.attempt)
+            return True
+
+    def status(self):
+        """Return only bounded, fixed-schema aggregate data; never tokens or paths."""
+        with self._tx() as (db, now):
+            self._maintain(db, now)
+            counts = dict(db.execute("SELECT status,count(*) FROM jobs GROUP BY status"))
+            return {"version": VERSION, "task": _TASK, "mode": "offline_fixture",
+                    "jobs": {k: counts.get(k, 0) for k in ("queued", "running", "succeeded", "failed", "expired")},
+                    "events": db.execute("SELECT count(*) FROM events").fetchone()[0]}
+
+    def run_once(self):
+        """No configurable commands, arbitrary callbacks, Internet, or credentials."""
+        self.tick()
+        claim = self.claim()
+        if claim is not None:
+            try:
+                # Fixed multi-agent fixture; no investment result or live adapter.
+                passed = _fixture_task()
+            except Exception:
+                passed = False  # never persist exception text
+            self.complete(claim, succeeded=passed is True)
+        return self.status()
+
+
+def _fixture_task():
+    from .agents import RunPolicy, run_agents
+    from .research_demo import demo_ledger
+    report = run_agents(demo_ledger(), mode="team", policy=RunPolicy())
+    return (report["origin"] == "fixture" and report["model_version"] == "fixture-agent-v1"
+            and report["external_model_calls"] == 0 and report["reserved_cost_usd"] == "0"
+            and report["risk_increase_authorized"] is False
+            and len(report["stages"]) == 4
+            and all(stage["status"] == "validated" for stage in report["stages"]))
