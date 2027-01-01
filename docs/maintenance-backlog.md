@@ -167,3 +167,23 @@ Accepted three non-blocking test enhancements, unchanged in the reviewed merge:
 - [x] Add five regression groups and flat installation research CLI checks.
 - [ ] Production host throughput, clock/lease headroom under load, and
   independent archival/checkpoint verification remain deployment gates.
+
+## PR #9 second review (merged 21ad285; reviewed 685c8fd)
+
+- [x] Validate exported synthetic Chain construction: positive equity for known
+  NAV, valid peak/max drawdown and all-null unknown state.
+- [x] Window-outside pending running/queued tasks fall back to write maintenance.
+- [x] Odd half-even and integer-crossing exact rounding.
+- [x] Backward audit clock within existing freshness window remains stale.
+
+## V2.5c-1 account ingestion gates
+
+- [x] Fixed OKX GET allowlist, separate timestamp/bill-ID pagination, explicit
+  live authorization gate, scoped pseudonymous local snapshot ledger and
+  conservative per-currency reconciliation using MockTransport.
+- [ ] Independently confirm live regional endpoint/permission, coherent valuation
+  times, funding valuation and balance semantics, bill finality/watermark and
+  coverage (including subaccounts, fees, earn, fiat and supported bill types).
+  Real NAV remains unknown until these gates are satisfied. Do not infer USD from USDT.
+- [ ] Production timer authorization, backup/restore, independent checkpoints,
+  retained account scope, capacity/rotation and operational throughput.
