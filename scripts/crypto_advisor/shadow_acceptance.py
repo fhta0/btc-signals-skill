@@ -28,9 +28,10 @@ def _trust(trust,evidence_trust):
 def _signed(env,role,trust,package,valuation,at,fields):
     body=r._signed(env,role,trust)
     _shape(body,"version role origin scope_tag package_hash valuation_ms available_ms "+fields)
+    ready=max(a.ms(package["certificate"]["body"]["available_ms"]),a.ms(package["revocations"]["body"]["available_ms"]))
     if (body["version"]!=VERSION or body["origin"]!=package["mode"]["origin"]
             or body["scope_tag"]!=package["mode"]["scope_tag"] or body["package_hash"]!=_digest(package)
-            or a.ms(body["valuation_ms"])!=valuation or not valuation<=a.ms(body["available_ms"])<=at): a.reject()
+            or a.ms(body["valuation_ms"])!=valuation or not max(valuation,ready)<=a.ms(body["available_ms"])<=at): a.reject()
     return body
 
 

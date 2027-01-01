@@ -391,3 +391,22 @@ Accepted three non-blocking test enhancements, unchanged in the reviewed merge:
   provisioning, independent price reasonableness and externally held
   checkpoint recovery, 2 then 24 hourly observations, model evaluation
   and separately authorized email. Do not claim live certification yet.
+
+## PR #15 second review (merged cec42291)
+
+- [x] Low risk: outer role signatures cannot predate the latest inner
+  certificate or revocation evidence availability.
+- [x] Regression: reject a dangling sidecar symlink where the platform
+  supports creating it (otherwise explicitly skip the OS-specific case).
+- [x] Regression: all four role signatures reject sub-second causal inversion;
+  late primary/config evidence also fails the unchanged freshness gate.
+- [x] Regression: longer divergent checkpoint chain and valid revocation
+  transition coverage.
+- [x] V2.6a: isolated private install, local doctor/config, consent-gated
+  single capture and independently signed hourly acceptance with additional
+  nonstable book/mark valuation gate.
+- [ ] Private acceptance still requires independent signed source provisioning,
+  initial baseline, actual account capture, checkpoint recovery and 2–24 hour
+  shadow chain. The 1% extra pilot price envelopes require real-data
+  calibration, not a production threshold relaxation.
+- [ ] Separate existing V2.2c budget lock contention maintenance remains open.

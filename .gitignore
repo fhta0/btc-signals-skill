@@ -41,3 +41,6 @@ logs/
 
 # Private offline scheduler configuration
 scheduler.private.json
+
+# V2.6a private receipts/config/frames (outside checkout)
+*.private.json

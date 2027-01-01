@@ -74,7 +74,8 @@ def test_raw_transcript_replay(bad):
 
 def _sign(role,keys,package,valuation,**kw):
     body=dict(version=c.VERSION,role=role,origin=package["mode"]["origin"],scope_tag=package["mode"]["scope_tag"],
-              package_hash=_digest(package),valuation_ms=valuation,available_ms=valuation,**kw)
+              package_hash=_digest(package),valuation_ms=valuation,
+              available_ms=max(valuation,package["certificate"]["body"]["available_ms"],package["revocations"]["body"]["available_ms"]),**kw)
     return dict(body=body,signature=keys[role].sign(canonical(body).encode()).hex())
 
 
@@ -305,6 +306,17 @@ def test_primary_capture_causality(hour,delay):
         _sign_package(p,keys);_resign(f,signers)
         _resign_role(f,signers,"collection_reference",available_ms=T+delay)
         assert s.verify_hour(f,evidence_trust=trust,trust=anchors,at_ms=T+delay,allow_local=True)["status"]=="fixture_hour_candidate"
+        for role in s.ROLES:
+            _resign_role(f,signers,role,available_ms=T)
+            assert s.verify_hour(f,evidence_trust=trust,trust=anchors,at_ms=T+delay,allow_local=True)["status"]=="blocked"
+            _resign_role(f,signers,role,available_ms=T+delay)
+    else:
+        p["primary"]["available_ms"]=T+delay;p["cutoff_ms"]=T+delay
+        _edit(p,keys,"inventory",available_ms=T+delay)
+        _edit(p,keys,"certificate",available_ms=T+delay,cutoff_ms=T+delay,issued_ms=T+delay)
+        _edit(p,keys,"revocations",available_ms=T+delay)
+        _sign_package(p,keys);_resign(f,signers)
+        assert s.verify_hour(f,evidence_trust=trust,trust=anchors,at_ms=T+delay,allow_local=True)["status"]=="blocked"
 
 
 @pytest.mark.parametrize("suffix",["","-journal","-wal","-shm"])
@@ -550,6 +562,12 @@ def test_active_revocation_and_fork(history,hour,tmp_path):
     assert fork.audit(expected_checkpoint=forkhead)["records"]==4
     with pytest.raises(ValueError): vault.advance(fork,expected_previous=head,expected_checkpoint=forkhead)
     assert vault.inspect(expected_checkpoint=head)["checkpoint"]==head
+    longer=deepcopy(alternate)
+    _edit(longer,keys,"revocations",sequence=2)
+    longerhead=fork.record_revocations(longer["revocations"],expected_checkpoint=forkhead)["checkpoint"]
+    assert fork.audit(expected_checkpoint=longerhead)["records"]==5
+    with pytest.raises(ValueError): vault.advance(fork,expected_previous=head,expected_checkpoint=longerhead)
+    assert vault.inspect(expected_checkpoint=head)["checkpoint"]==head
     latest=deepcopy(frames[1]["package"])
     _edit(latest,keys,"revocations",sequence=2,revoked_serials=[frames[0]["package"]["certificate"]["body"]["serial"]])
     newhead=journal.record_revocations(latest["revocations"],expected_checkpoint=head)["checkpoint"]
@@ -645,3 +663,16 @@ def test_cashflow_timestamp_mismatch_after_valid_manifest(hour):
     _sync_flow(f,keys,signers,0,flows)
     assert e.verify_package(p,trust=trust,now_ms=T)["status"]=="fixture_evidence_candidate"
     assert _result(f,trust,anchors)["status"]=="blocked"
+
+
+def test_dangling_peer_link_before_creation(tmp_path,hour):
+    f,trust,_,_,_=hour;scope=f["package"]["mode"]["scope_tag"]
+    params=dict(scope_tag=scope,origin="fixture",trust=trust,allow_local=True,clock=lambda:T)
+    genesis=j.initial_checkpoint(scope_tag=scope,origin="fixture",trust=trust)
+    directory=_dir(tmp_path/"private")
+    try:
+        (directory/(j.DB_NAME+"-wal")).symlink_to(directory/"missing")
+    except (OSError,NotImplementedError):
+        pytest.skip("Symlink creation unavailable")
+    with pytest.raises(ValueError): v.CheckpointVault(directory,**params,expected_checkpoint=genesis,create=True)
+    assert not (directory/v.DB_NAME).exists()

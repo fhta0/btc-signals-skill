@@ -357,3 +357,14 @@ recovery verification, and contiguous hourly shadow acceptance. All new gates
 are disabled by default. No automatic external backups, live independent source
 provisioning, scheduler activation or production NAV authorization. See
 [V2.5d-3 design and limitations](docs/v2.5d3-shadow-acceptance.md).
+
+### V2.6a private deployment pilot
+
+Windows/Linux offline installation from a reviewed wheel and trusted local
+wheelhouse, private configuration and no-network doctor, separately authorized
+single-hour read-only capture and independent signed evidence acceptance.
+Additional nonstable market/book and simple perpetual mark gates are candidate
+checks only, not NAV certification. No automatic signing, paid model calls,
+email, scheduling activation or trading. Real independent evidence and baseline
+are still operator-provisioned. See the
+[private deployment runbook](docs/v2.6a-private-deployment.md).
