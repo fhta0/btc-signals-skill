@@ -5,6 +5,7 @@ CI uses the committed Git tree, not a potentially dirty/editable checkout.
 """
 import argparse
 import io
+import importlib.util
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
@@ -115,6 +116,13 @@ def check(source, workspace):
                  "-WindowsAclAcknowledged"]
     else:
         wrapper=["sh",ROOT/"deploy/install.sh",*args[3:]]
+    # Public synthetic wheelhouse only: expose a bounded installer error
+    # category to CI instead of the intentionally redacted CLI exit status.
+    spec=importlib.util.spec_from_file_location("deployment_installer",ROOT/"deploy/install.py")
+    installer=importlib.util.module_from_spec(spec);spec.loader.exec_module(installer)
+    installer.preflight(private_root,local_wheel,wheelhouse,hashlib.sha256(local_wheel.read_bytes()).hexdigest(),
+                        windows_acl_acknowledged=sys.platform=="win32")
+
     assert run(args, workspace).strip() == b"preflight_ok"
     assert run(wrapper, workspace).strip() == b"preflight_ok"
     assert run([*args, "--apply"], workspace).strip() == b"installed_offline"

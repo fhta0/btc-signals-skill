@@ -80,10 +80,18 @@ def _same(before,after):
             and after.st_nlink==1)
 
 
+def _same_open(before,after):
+    # Windows path stat and handle fstat may report different subsecond
+    # timestamp resolution. Recheck path timestamps separately below; bind
+    # the open descriptor by file identity and length on both platforms.
+    if os.name=="posix": return _same(before,after)
+    return os.path.samestat(before,after) and before.st_size==after.st_size
+
+
 def _copy_checked(path,info,destination=None):
     h=hashlib.sha256();size=0
     with path.open("rb") as stream:
-        if not _same(info,os.fstat(stream.fileno())): raise ValueError("wheel changed")
+        if not _same_open(info,os.fstat(stream.fileno())): raise ValueError("wheel changed")
         out=None
         try:
             if destination:
@@ -95,7 +103,7 @@ def _copy_checked(path,info,destination=None):
                 h.update(block)
                 if out: out.write(block)
             if out: out.flush();os.fsync(out.fileno())
-            if size!=info.st_size or not _same(info,os.fstat(stream.fileno())) or not _same(info,_wheel_info(path)):
+            if size!=info.st_size or not _same_open(info,os.fstat(stream.fileno())) or not _same(info,_wheel_info(path)):
                 raise ValueError("wheel changed")
         finally:
             if out: out.close()
@@ -134,11 +142,11 @@ def preflight(root,wheel,wheelhouse,sha256,*,windows_acl_acknowledged=False):
 
 
 _AUDIT=r"""
-import importlib.metadata as m, json, pathlib, sys, sysconfig
+import importlib.metadata as m, json, pathlib, sys, sysconfig, urllib.parse, urllib.request
 target=pathlib.Path(sys.prefix).resolve()
 stage=pathlib.Path(sys.argv[1]).resolve()
 if pathlib.Path(sys.argv[2]).resolve().parent!=stage: raise SystemExit(2)
-expected=pathlib.Path(sys.argv[2]).resolve().as_uri()
+expected=pathlib.Path(sys.argv[2]).resolve()
 if pathlib.Path(sys.argv[3]).resolve()!=target: raise SystemExit(2)
 sites={pathlib.Path(sysconfig.get_path(k)).resolve() for k in ("purelib","platlib")}
 if not all(p.is_relative_to(target) for p in sites): raise SystemExit(2)
@@ -149,7 +157,10 @@ for dist in m.distributions():
     raw=dist.read_text("direct_url.json")
     if raw is not None:
         data=json.loads(raw)
-        if data.get("url")!=expected or dist.metadata["Name"].lower().replace("_","-")!="crypto-investment-advisor": raise SystemExit(2)
+        url=urllib.parse.urlsplit(data.get("url",""))
+        if url.scheme!="file" or url.netloc or url.query or url.fragment: raise SystemExit(2)
+        if pathlib.Path(urllib.request.url2pathname(url.path)).resolve()!=expected: raise SystemExit(2)
+        if dist.metadata["Name"].lower().replace("_","-")!="crypto-investment-advisor": raise SystemExit(2)
         found+=1
 if found!=1: raise SystemExit(2)
 """
