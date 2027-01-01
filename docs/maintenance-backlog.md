@@ -106,3 +106,27 @@ Accepted non-blocking observations for later maintenance:
   valid, prerelease journal version isolated. Document rolling outcome window.
 - [x] Add private projection, CLI/encoding/isolation, interrupted creation,
   streamed bounds/deadline, rehashed type/chronology regressions.
+
+## PR #7 second review (merged at f7ef96a, reviewed ca71f7a)
+
+Accepted three non-blocking test enhancements, unchanged in the reviewed merge:
+
+- [ ] Stream EOF after a complete valid JSON body crosses the monotonic deadline:
+  explicitly exercise the post-loop deadline guard in forward_market.
+- [ ] Assert _project(None, ...) rejects non-dict input; separately exercise valid
+  account sections with top-level complete != True yielding snapshot_incomplete.
+- [ ] Assert a negative subquantum MACD residue normalizes to canonical zero.
+
+
+## PR #8 first review remediation (2.5a.1)
+
+- [x] Reject existing main database reparse point/dangling symlink and every
+  pre-existing sidecar before exclusive create; check clock before opening.
+- [x] Reject Windows device/extended/UNC namespaces and non-fixed/mapped
+  volumes both before and after resolution, and preserve source-tree privacy.
+- [x] Infer protected roots from actual source/archive, installed wheel/venv
+  and flat layouts, never a whole filesystem root; standalone test imports.
+- [x] Normalize config lookup/parse failures to path-free ValueError;
+  document UTF-8 without BOM and development queue version isolation.
+- [x] Add six requested regression groups, standalone checkout CI and flat
+  wheel runtime probe; original offline fixture-only policy unchanged.

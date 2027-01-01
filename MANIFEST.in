@@ -11,3 +11,5 @@ exclude CLAUDE.md pytest.ini requirements.txt .gitignore
 exclude scripts/advisor_review.py scripts/advisor_history.py
 exclude scripts/okx_live_trade.py scripts/paper_trade.py scripts/backtest.py
 global-exclude .env .env.* *.sqlite *.sqlite-* *.sqlite3 *.sqlite3-* *.db *.db-* *.pyc *.pyo *.csv
+
+global-exclude scheduler.private.json

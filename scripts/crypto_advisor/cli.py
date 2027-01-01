@@ -13,7 +13,25 @@ def main(argv=None):
     mode.add_argument("--evaluation-demo", action="store_true", help="Offline paired synthetic agent evaluation")
     mode.add_argument("--shadow-demo", action="store_true", help="Offline synthetic V2.3 historical simulation")
     mode.add_argument("--forward-demo", action="store_true", help="Offline synthetic V2.4 forward capture protocol")
+    mode.add_argument("--scheduler-demo", action="store_true", help="Offline temporary V2.5a queue demo")
+    mode.add_argument("--scheduler-init", metavar="PRIVATE_DIR", help="Explicitly initialize private offline queue")
+    mode.add_argument("--scheduler-tick", metavar="PRIVATE_DIR", help="Execute one offline scheduler tick")
     args = parser.parse_args(argv)
+    if args.scheduler_demo or args.scheduler_init is not None or args.scheduler_tick is not None:
+        try:
+            if args.scheduler_demo:
+                from .scheduler_demo import scheduler_demo
+                output = scheduler_demo()
+            else:
+                from .scheduler import Scheduler
+                if args.scheduler_init is not None:
+                    output = Scheduler(args.scheduler_init, create=True).status()
+                else:
+                    output = Scheduler(args.scheduler_tick).run_once()
+            write_json(output)
+            return 0
+        except (ValueError, OSError, RuntimeError):
+            return report_error()
     if args.forward_demo:
         from .forward_demo import forward_demo
         try:

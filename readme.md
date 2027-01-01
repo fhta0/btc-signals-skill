@@ -271,3 +271,12 @@ collection protocol, without live requests or credentials. For separately
 authorized local public GET collection and private read-only account capture,
 see [V2.4 technical design](docs/v2.4-forward-research.md). No model invocation
 or order execution is enabled; forward results are hypothetical.
+
+
+### V2.5a private scheduler (offline only)
+
+`python -m crypto_advisor --scheduler-demo` exercises a temporary persistent
+hourly queue and restart deduplication with a fixed synthetic team fixture.
+For explicit private local initialization and ticks, see
+[V2.5a scheduler design](docs/v2.5a-private-scheduler.md). No real cloud deployment,
+account reads, paid model calls, email or trade execution is enabled.
